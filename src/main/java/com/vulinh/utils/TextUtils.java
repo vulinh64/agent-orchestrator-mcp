@@ -22,6 +22,8 @@ public final class TextUtils {
     addUnit(parts, duration.toMinutesPart(), "minute");
     addUnit(parts, duration.toSecondsPart(), "second");
     addUnit(parts, duration.toMillisPart(), "millisecond");
+    addUnit(parts, duration.toNanosPart() / 1_000 % 1_000, "microsecond");
+    addUnit(parts, duration.toNanosPart() % 1_000, "nanosecond");
 
     return parts.isEmpty() ? duration.toString() : String.join(" ", parts);
   }
@@ -31,6 +33,10 @@ public final class TextUtils {
    * pair (the excerpt is one char shorter when the cut would fall inside one).
    */
   public static String excerpt(String text, int maxLength) {
+    if (maxLength <= 0) {
+      return "";
+    }
+
     if (text.length() <= maxLength) {
       return text;
     }

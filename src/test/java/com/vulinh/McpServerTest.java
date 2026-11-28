@@ -6,6 +6,7 @@ import module java.base;
 import module java.net.http;
 
 import com.vulinh.service.ConversationService;
+import dev.toonformat.jtoon.JToon;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -106,7 +107,8 @@ class McpServerTest {
       assertTrue(
           instructions.contains("up to " + ConversationService.MAX_TEXT_LENGTH + " characters"),
           instructions);
-      assertFalse(instructions.contains("{") || instructions.contains("}"), instructions);
+      assertFalse(Pattern.compile("\\{[A-Za-z]+}").matcher(instructions).find(), instructions);
+      assertTrue(instructions.contains("Tool results are encoded as TOON"), instructions);
 
       var descriptions = new HashMap<String, String>();
 
@@ -175,6 +177,10 @@ class McpServerTest {
       assertEquals("API contract?".length(), question.path("textLength").intValue());
 
       var snapshot = call(client, "poll_updates", Map.of("token", token));
+      var rawSnapshot = rawText(client, "poll_updates", Map.of("token", token));
+
+      assertFalse(rawSnapshot.startsWith("{"), rawSnapshot);
+      assertTrue(rawSnapshot.contains("incoming[1]{"), rawSnapshot);
       var inbox = snapshot.path("incoming");
 
       assertEquals("backend", inbox.get(0).path("fromName").stringValue());
@@ -265,7 +271,19 @@ class McpServerTest {
 
     assertFalse(result.path("isError").booleanValue(), response.toString());
 
-    return mapper.readTree(result.path("content").get(0).path("text").stringValue());
+    // Tool results are TOON by default; decode to JSON for structural assertions.
+    return mapper.readTree(
+        JToon.decodeToJson(result.path("content").get(0).path("text").stringValue()));
+  }
+
+  private String rawText(HttpClient client, String name, Map<String, ?> arguments)
+      throws Exception {
+    return toolCall(client, name, arguments)
+        .path("result")
+        .path("content")
+        .get(0)
+        .path("text")
+        .stringValue();
   }
 
   private JsonNode toolCall(HttpClient client, String name, Map<String, ?> arguments)

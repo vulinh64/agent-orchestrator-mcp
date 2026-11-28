@@ -22,7 +22,9 @@ class CoordinationServiceTest {
   private final McpEvictionProperties properties = McpEvictionProperties.builder().build();
   private final AgentRegistry registry = new AgentRegistry(properties, clock);
   private final ConversationService conversations =
-      new ConversationService(properties, registry, clock);
+      new ConversationService(properties, registry, clock, RUN_ID);
+
+  private static final long RUN_ID = 7;
 
   @Test
   void concurrentQuestionRetriesAndAnswersRemainAtomic() throws Exception {
@@ -298,7 +300,7 @@ class CoordinationServiceTest {
     var empty = conversations.pollUpdates(recipient.token(), null);
     var base = empty.sequence();
 
-    assertEquals(ChronoUnit.MICROS.between(Instant.EPOCH, clock.instant()), base);
+    assertEquals(RUN_ID << 32, base);
     assertTrue(empty.incoming().isEmpty());
     assertTrue(empty.answered().isEmpty());
 
@@ -373,25 +375,52 @@ class CoordinationServiceTest {
 
     var oldCursor = conversations.pollUpdates(recipient.token(), null).sequence();
 
-    // Simulate a restart: fresh in-memory state, later start time.
-    clock.advance(Duration.ofSeconds(1));
+    // Simulate restarts with fresh state, including one after the host clock stepped backwards;
+    // the new run's ID is lower in one case and higher in the other.
+    clock.advance(Duration.ofHours(-1));
 
-    var restartedRegistry = new AgentRegistry(properties, clock);
-    var restarted = new ConversationService(properties, restartedRegistry, clock);
-    var newSender = restartedRegistry.register(UUID.randomUUID(), "sender", "role");
-    var newRecipient = restartedRegistry.register(UUID.randomUUID(), "recipient", "role");
+    for (var newRunId : List.of(RUN_ID - 1, RUN_ID + 1)) {
+      var restartedRegistry = new AgentRegistry(properties, clock);
+      var restarted = new ConversationService(properties, restartedRegistry, clock, newRunId);
+      var newSender = restartedRegistry.register(UUID.randomUUID(), "sender", "role");
+      var newRecipient = restartedRegistry.register(UUID.randomUUID(), "recipient", "role");
 
-    for (int index = 0; index < 60; index++) {
-      restarted.askQuestion(newSender.token(), newRecipient.id(), UUID.randomUUID(), "new");
+      for (int index = 0; index < 60; index++) {
+        restarted.askQuestion(newSender.token(), newRecipient.id(), UUID.randomUUID(), "new");
+      }
+
+      var error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> restarted.pollUpdates(newRecipient.token(), oldCursor));
+
+      assertTrue(error.getMessage().contains("resync"), error.getMessage());
+      assertEquals(60, restarted.pollUpdates(newRecipient.token(), null).incoming().size());
+    }
+  }
+
+  @Test
+  void runIdsAreRandomAndKeepSequencesWithinTheJavaScriptSafeRange() {
+    var agent = register("agent");
+    var maxSafeInteger = (1L << 53) - 1;
+
+    for (int index = 0; index < 20; index++) {
+      var origin =
+          new ConversationService(properties, registry, clock)
+              .pollUpdates(agent.token(), null)
+              .sequence();
+
+      assertEquals(0, origin & 0xFFFF_FFFFL);
+      assertTrue(origin >>> 32 >= 1 && origin >>> 32 < ConversationService.MAX_RUN_ID);
+      assertTrue(origin + 0xFFFF_FFFFL <= maxSafeInteger);
     }
 
-    var error =
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> restarted.pollUpdates(newRecipient.token(), oldCursor));
-
-    assertTrue(error.getMessage().contains("resync"), error.getMessage());
-    assertEquals(60, restarted.pollUpdates(newRecipient.token(), null).incoming().size());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new ConversationService(properties, registry, clock, 0));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new ConversationService(properties, registry, clock, ConversationService.MAX_RUN_ID));
   }
 
   @Test
@@ -400,6 +429,9 @@ class CoordinationServiceTest {
     assertEquals("1 minute 30 seconds", TextUtils.describe(Duration.ofSeconds(90)));
     assertEquals("600 milliseconds", TextUtils.describe(Duration.ofMillis(600)));
     assertEquals("1 day 1 hour", TextUtils.describe(Duration.ofHours(25)));
+    assertEquals("1 second 500 microseconds", TextUtils.describe(Duration.ofNanos(1_000_500_000)));
+    assertEquals("5 nanoseconds", TextUtils.describe(Duration.ofNanos(5)));
+    assertEquals("", TextUtils.excerpt("anything", 0));
   }
 
   @Test

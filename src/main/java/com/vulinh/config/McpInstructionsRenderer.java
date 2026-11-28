@@ -19,8 +19,12 @@ import org.springframework.stereotype.Component;
 @RequiredArgsConstructor
 public class McpInstructionsRenderer implements BeanPostProcessor {
 
+  private static final String TOON_DESCRIPTION =
+      "encoded as TOON, a compact form of JSON: \"key: value\" lines, indentation for nesting, and \"name[N]{a,b}:\" followed by N rows of comma-separated values (quoted when needed)";
+
   // Resolved lazily: post-processors are created before ordinary beans.
   private final ObjectProvider<McpEvictionProperties> evictionProperties;
+  private final ObjectProvider<McpToolResultProperties> toolResultProperties;
 
   @Override
   public Object postProcessBeforeInitialization(Object bean, String beanName) {
@@ -33,12 +37,18 @@ public class McpInstructionsRenderer implements BeanPostProcessor {
 
   public String render(String template) {
     var eviction = evictionProperties.getObject();
+    var resultFormat =
+        switch (toolResultProperties.getObject().format()) {
+          case JSON -> "encoded as JSON";
+          case TOON -> TOON_DESCRIPTION;
+        };
 
     return template
         .replace("{questionTimeout}", TextUtils.describe(eviction.questionTimeout()))
         .replace("{answerRetention}", TextUtils.describe(eviction.answerRetention()))
         .replace("{agentIdleTimeout}", TextUtils.describe(eviction.agentIdleTimeout()))
         .replace("{excerptLength}", String.valueOf(ConversationService.EXCERPT_LENGTH))
-        .replace("{maxTextLength}", String.valueOf(ConversationService.MAX_TEXT_LENGTH));
+        .replace("{maxTextLength}", String.valueOf(ConversationService.MAX_TEXT_LENGTH))
+        .replace("{resultFormat}", resultFormat);
   }
 }

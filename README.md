@@ -139,6 +139,7 @@ Use this with clients that accept the `mcpServers` format. For other clients, en
 | `SERVER_FORWARD_HEADERS_STRATEGY` | `server.forward-headers-strategy` | `framework`, `native`, `none` | `framework` |
 | `MCP_PROTOCOL` | `spring.ai.mcp.server.protocol` | `SSE`, `STREAMABLE`, `STATELESS` | `STATELESS` |
 | `MCP_BANNER_FORMAT` | `mcp.banner.format` | `JSON`, `TOON` | `JSON` |
+| `MCP_TOOL_RESULT_FORMAT` | `mcp.tool-result.format` | `TOON`, `JSON` (structured tool results) | `TOON` |
 | `MCP_SECURITY_ALLOWED_ORIGIN_PATTERNS` | `mcp.security.allowed-origin-patterns` | Comma-separated origin patterns | `localhost`, `127.0.0.1`, `[::1]` on any port |
 
 Browser requests whose `Origin` header does not match an allowed pattern receive HTTP 403 (protection against DNS rebinding). MCP clients that send no `Origin` header are unaffected. Patterns use Spring CORS syntax, for example `https://*.example.com` or `http://localhost:[*]`.
@@ -151,7 +152,7 @@ Select one transport per server instance:
 
 Custom connection paths use `spring.ai.mcp.server.sse-endpoint` for SSE or `spring.ai.mcp.server.streamable-http.mcp-endpoint` for the HTTP transports. The banner and configuration endpoint reflect those paths.
 
-TOON is a display format for the client configuration. MCP wire messages and tool responses remain JSON. Tool polls return immediately under every transport; SSE transport connections can remain open independently of polling.
+Structured tool results (registrations, agent lists, snapshots, questions, answers) are encoded as [TOON](https://github.com/toon-format/toon) by default: `key: value` lines, and lists of records as a header plus one row per record, which is easier to read and smaller than JSON. Set `MCP_TOOL_RESULT_FORMAT=JSON` for clients or scripts that need JSON. `get_instructions` returns plain text and errors are plain messages in either mode. The server instructions tell agents which format to expect. The banner format is a separate setting and only affects the client configuration display; MCP wire messages remain JSON-RPC. Tool polls return immediately under every transport; SSE transport connections can remain open independently of polling.
 
 ## First conversation
 
@@ -165,7 +166,7 @@ These are MCP tool calls, not REST endpoints. Let each agent invoke the tools th
 | 4    | Frontend | `ask_question`    | `{"token":"<frontend token>","to":"<backend id>","requestId":"7c20b51b-06b1-4c3e-a3f8-3bd2b758365e","text":"What will GET /users return? Include status codes and an example response."}`        |
 | 5    | Backend  | `poll_updates`    | `{"token":"<backend token>"}`                                                                                                                                                                    |
 | 6    | Backend  | `answer_question` | `{"token":"<backend token>","questionId":"<question id>","text":"Proposed contract: HTTP 200 with an array of objects containing id (UUID) and displayName (string). Empty results return []."}` |
-| 7    | Frontend | `poll_updates`    | `{"token":"<frontend token>","afterSequence":<sequence from the frontend's previous poll_updates>}`                                                                                              |
+| 7    | Frontend | `poll_updates`    | `{"token":"<frontend token>"}` (first poll; later polls add `"afterSequence":<sequence from the previous result>`)                                                                                |
 | 8    | Each     | `unregister`      | `{"token":"<own token>"}` when its work is finished                                                                                                                                              |
 
 Registration returns a public `id`, `name`, `role`, `lastActivity`, and a private `token`. Agents pass their own token to every other tool and address other agents by public `id`; `list_agents` never shows tokens, so an agent cannot act as another. Names and roles become lowercase with surrounding whitespace trimmed and internal whitespace collapsed; name collisions receive suffixes such as `backend~2` (truncated to stay within 64 characters). Asking returns the question's `id`, `textLength`, and `expiresAt`; the text is not echoed back. Save the id to match the answer later.

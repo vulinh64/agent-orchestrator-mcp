@@ -20,6 +20,7 @@ import com.vulinh.utils.TextUtils;
 import lombok.Builder;
 import lombok.Locked;
 import lombok.With;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /** Owns conversations; nested locking is always conversation lock then agent registry lock. */
@@ -30,6 +31,9 @@ public class ConversationService {
   public static final int MAX_QUESTIONS_PER_SENDER = 1024;
   public static final int MAX_TEXT_LENGTH = 32768;
   public static final int EXCERPT_LENGTH = 512;
+  // Run IDs occupy bits 32-51 and the per-run counter bits 0-31, so sequences stay below 2^53 and
+  // remain exact in JSON/JavaScript clients.
+  public static final long MAX_RUN_ID = 1L << 20;
 
   private final McpEvictionProperties evictionProperties;
   private final AgentRegistry agentRegistry;
@@ -46,17 +50,32 @@ public class ConversationService {
   // Change numbers assigned when a question or answer is created; drive poll_updates cursors.
   private final Map<UUID, Long> questionSequences = new HashMap<>();
   private final Map<UUID, Long> answerSequences = new HashMap<>();
-  // The counter starts at the startup time in microseconds, so cursors from an earlier server run
-  // fall below this run's range and are rejected instead of silently hiding new entries.
+  // Each server run picks a random run ID and numbers its changes from runId * 2^32, so a cursor
+  // from another run falls outside this run's range and is rejected instead of silently hiding new
+  // entries. Unlike a wall-clock origin, this is immune to the host clock stepping backwards.
   private final long sequenceOrigin;
   private long sequence;
 
+  @Autowired
   public ConversationService(
       McpEvictionProperties evictionProperties, AgentRegistry agentRegistry, Clock clock) {
+    this(evictionProperties, agentRegistry, clock, new SecureRandom().nextLong(1, MAX_RUN_ID));
+  }
+
+  /** Creates the service with a fixed run ID in {@code [1, MAX_RUN_ID)}; used by tests. */
+  public ConversationService(
+      McpEvictionProperties evictionProperties,
+      AgentRegistry agentRegistry,
+      Clock clock,
+      long runId) {
+    if (runId < 1 || runId >= MAX_RUN_ID) {
+      throw new IllegalArgumentException("runId must be in [1, %d)".formatted(MAX_RUN_ID));
+    }
+
     this.evictionProperties = evictionProperties;
     this.agentRegistry = agentRegistry;
     this.clock = clock;
-    this.sequenceOrigin = ChronoUnit.MICROS.between(Instant.EPOCH, clock.instant());
+    this.sequenceOrigin = runId << 32;
     this.sequence = sequenceOrigin;
   }
 

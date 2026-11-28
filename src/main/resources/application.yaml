@@ -9,9 +9,12 @@ spring.ai.mcp.server:
   name: agent-orchestrator-mcp
   version: 1.0.0
   # Sent to clients during initialization and returned by the get_instructions tool. McpInstructionsRenderer
-  # replaces {questionTimeout}, {answerRetention}, {agentIdleTimeout}, {excerptLength} and {maxTextLength}.
+  # replaces {questionTimeout}, {answerRetention}, {agentIdleTimeout}, {excerptLength}, {maxTextLength}
+  # and {resultFormat}.
   instructions: |
     Agent coordination server: register, then exchange questions and answers with other agents.
+
+    Tool results are {resultFormat}. get_instructions returns plain text; errors are plain messages.
 
     1. Call register once with a requestId UUID you generate, a preferredName and a role. Keep the returned token private and pass it to every other tool; agent ids are public addresses.
     2. Use list_agents to find a recipient by role, then ask_question with a fresh requestId per question. Reuse a requestId only to retry with identical arguments.
@@ -25,6 +28,7 @@ spring.ai.mcp.server:
     Lifetimes: unanswered questions expire {questionTimeout} after creation and answers are kept for {answerRetention}. Agents inactive for {agentIdleTimeout} are removed with their conversations and must register again (new id and token); any call with your token keeps you active. Cancellations and expiries are not reported by poll_updates with afterSequence; an "Unknown question" error means the question is gone. Texts accept up to {maxTextLength} characters and Markdown.
 mcp:
   banner.format: ${MCP_BANNER_FORMAT:JSON}
+  tool-result.format: ${MCP_TOOL_RESULT_FORMAT:TOON}
   eviction:
     enabled: ${MCP_EVICTION_ENABLED:true}
     interval: ${MCP_EVICTION_INTERVAL:30s}
