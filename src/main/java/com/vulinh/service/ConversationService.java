@@ -9,8 +9,14 @@ import module java.base;
 import com.vulinh.config.McpEvictionProperties;
 import com.vulinh.data.Agent;
 import com.vulinh.data.Answer;
+import com.vulinh.data.AnswerHeader;
+import com.vulinh.data.ConversationSnapshot;
 import com.vulinh.data.PendingQuestion;
 import com.vulinh.data.Question;
+import com.vulinh.data.QuestionHeader;
+import com.vulinh.data.SentAnswer;
+import com.vulinh.data.SentQuestion;
+import com.vulinh.utils.TextUtils;
 import lombok.Builder;
 import lombok.Locked;
 import lombok.RequiredArgsConstructor;
@@ -25,6 +31,7 @@ public class ConversationService {
   public static final int MAX_ENTRIES = 8912;
   public static final int MAX_QUESTIONS_PER_SENDER = 1024;
   public static final int MAX_TEXT_LENGTH = 32768;
+  public static final int EXCERPT_LENGTH = 512;
 
   private final McpEvictionProperties evictionProperties;
   private final AgentRegistry agentRegistry;
@@ -38,9 +45,13 @@ public class ConversationService {
   private final Map<UUID, Answer> answers = new HashMap<>();
   private final Map<RequestKey, UUID> questionRequests = new HashMap<>();
   private final Map<UUID, Integer> questionsPerSender = new HashMap<>();
+  // Change numbers assigned when a question or answer is created; drive poll_updates cursors.
+  private final Map<UUID, Long> questionSequences = new HashMap<>();
+  private final Map<UUID, Long> answerSequences = new HashMap<>();
+  private long sequence;
 
   @Locked.Write("conversationsLock")
-  public Question askQuestion(UUID token, UUID to, UUID requestId, String text) {
+  public SentQuestion askQuestion(UUID token, UUID to, UUID requestId, String text) {
     var from = agentRegistry.authenticate(token).id();
 
     agentRegistry.requireAgent(to);
@@ -56,7 +67,7 @@ public class ConversationService {
         throw new IllegalArgumentException("requestId already used with different question data");
       }
 
-      return existing;
+      return toSentQuestion(existing);
     }
 
     checkCapacity(questions.size(), MAX_ENTRIES, "Question");
@@ -80,12 +91,13 @@ public class ConversationService {
     questions.put(question.id(), question);
     questionRequests.put(requestKey(from, requestId), question.id());
     questionsPerSender.merge(from, 1, Integer::sum);
+    questionSequences.put(question.id(), ++sequence);
 
-    return question;
+    return toSentQuestion(question);
   }
 
   @Locked.Write("conversationsLock")
-  public Answer answerQuestion(UUID token, UUID questionId, String text) {
+  public SentAnswer answerQuestion(UUID token, UUID questionId, String text) {
     var agentId = agentRegistry.authenticate(token).id();
 
     var question = requireQuestion(questionId);
@@ -103,7 +115,7 @@ public class ConversationService {
         throw new IllegalArgumentException("Question already has a different answer");
       }
 
-      return existing;
+      return toSentAnswer(question, existing);
     }
 
     checkCapacity(answers.size(), MAX_ENTRIES, "Answer");
@@ -120,33 +132,83 @@ public class ConversationService {
             .build();
 
     answers.put(questionId, answer);
+    answerSequences.put(questionId, ++sequence);
 
-    return answer;
+    return toSentAnswer(question, answer);
   }
 
+  /**
+   * Returns excerpt-only headers of unanswered questions to the caller and of answers to the
+   * caller's questions, limited to entries created after {@code afterSequence} when it is given.
+   */
   @Locked.Read("conversationsLock")
-  public List<PendingQuestion> pollQuestion(UUID token) {
+  public ConversationSnapshot pollUpdates(UUID token, Long afterSequence) {
     var agentId = agentRegistry.authenticate(token).id();
+
+    if (afterSequence != null && afterSequence < 0) {
+      throw new IllegalArgumentException("afterSequence must not be negative");
+    }
+
+    // A cursor beyond the counter is stale or invented and would silently hide new entries.
+    if (afterSequence != null && afterSequence > sequence) {
+      throw new IllegalArgumentException(
+          "afterSequence %d is newer than the current sequence %d; poll without afterSequence to resync"
+              .formatted(afterSequence, sequence));
+    }
+
+    var after = afterSequence == null ? 0L : afterSequence;
     var now = clock.instant();
 
-    return questions.values().stream()
-        .filter(
-            question ->
-                question.to().equals(agentId)
-                    && !answers.containsKey(question.id())
-                    && !isExpired(question, now))
-        .map(this::toPendingQuestion)
-        .toList();
+    var incoming =
+        questions.values().stream()
+            .filter(
+                question ->
+                    question.to().equals(agentId)
+                        && !answers.containsKey(question.id())
+                        && !isExpired(question, now)
+                        && questionSequences.get(question.id()) > after)
+            .map(this::toQuestionHeader)
+            .toList();
+
+    var answered =
+        questions.values().stream()
+            .filter(
+                question ->
+                    question.from().equals(agentId)
+                        && answers.containsKey(question.id())
+                        && !isExpired(question, now)
+                        && answerSequences.get(question.id()) > after)
+            .map(question -> toAnswerHeader(answers.get(question.id())))
+            .toList();
+
+    return ConversationSnapshot.builder()
+        .sequence(sequence)
+        .incoming(incoming)
+        .answered(answered)
+        .build();
   }
 
   @Locked.Read("conversationsLock")
-  public List<Answer> pollAnswer(UUID token, UUID questionId) {
+  public PendingQuestion getQuestion(UUID token, UUID questionId) {
+    var agentId = agentRegistry.authenticate(token).id();
+
+    var question = requireQuestion(questionId);
+
+    if (!question.to().equals(agentId)) {
+      throw new IllegalArgumentException("Only the question recipient may read it");
+    }
+
+    return toPendingQuestion(question);
+  }
+
+  @Locked.Read("conversationsLock")
+  public List<Answer> getAnswer(UUID token, UUID questionId) {
     var agentId = agentRegistry.authenticate(token).id();
 
     var question = requireQuestion(questionId);
 
     if (!question.from().equals(agentId)) {
-      throw new IllegalArgumentException("Only the question sender may poll its answer");
+      throw new IllegalArgumentException("Only the question sender may read its answer");
     }
 
     var answer = answers.get(questionId);
@@ -155,7 +217,7 @@ public class ConversationService {
   }
 
   @Locked.Write("conversationsLock")
-  public Question cancelQuestion(UUID token, UUID questionId) {
+  public SentQuestion cancelQuestion(UUID token, UUID questionId) {
     var agentId = agentRegistry.authenticate(token).id();
 
     var question = requireQuestion(questionId);
@@ -166,7 +228,7 @@ public class ConversationService {
 
     removeQuestion(question);
 
-    return question;
+    return toSentQuestion(question);
   }
 
   @Locked.Write("conversationsLock")
@@ -232,6 +294,24 @@ public class ConversationService {
         .build();
   }
 
+  // Caller holds conversationsLock; see toPendingQuestion for why the sender exists.
+  private QuestionHeader toQuestionHeader(Question question) {
+    var sender = agentRegistry.requireAgent(question.from());
+    var excerpt = TextUtils.excerpt(question.text(), EXCERPT_LENGTH);
+
+    return QuestionHeader.builder()
+        .id(question.id())
+        .from(question.from())
+        .fromName(sender.name())
+        .fromRole(sender.role())
+        .textLength(question.text().length())
+        .excerpt(excerpt)
+        .truncated(excerpt.length() < question.text().length())
+        .createdAt(question.createdAt())
+        .expiresAt(question.expiresAt())
+        .build();
+  }
+
   // Caller holds conversationsLock for writing.
   private void removeQuestionsOf(Set<UUID> agentIds) {
     if (!agentIds.isEmpty()) {
@@ -249,6 +329,8 @@ public class ConversationService {
   private void removeQuestion(Question question) {
     questions.remove(question.id());
     answers.remove(question.id());
+    questionSequences.remove(question.id());
+    answerSequences.remove(question.id());
     questionRequests.remove(requestKey(question.from(), question.requestId()));
     questionsPerSender.computeIfPresent(
         question.from(), (_, count) -> count > 1 ? count - 1 : null);
@@ -256,6 +338,41 @@ public class ConversationService {
 
   private static RequestKey requestKey(UUID from, UUID requestId) {
     return RequestKey.builder().from(from).requestId(requestId).build();
+  }
+
+  private static SentQuestion toSentQuestion(Question question) {
+    return SentQuestion.builder()
+        .id(question.id())
+        .requestId(question.requestId())
+        .to(question.to())
+        .textLength(question.text().length())
+        .createdAt(question.createdAt())
+        .expiresAt(question.expiresAt())
+        .build();
+  }
+
+  private static AnswerHeader toAnswerHeader(Answer answer) {
+    var excerpt = TextUtils.excerpt(answer.text(), EXCERPT_LENGTH);
+
+    return AnswerHeader.builder()
+        .questionId(answer.questionId())
+        .from(answer.from())
+        .textLength(answer.text().length())
+        .excerpt(excerpt)
+        .truncated(excerpt.length() < answer.text().length())
+        .createdAt(answer.createdAt())
+        .retainedUntil(answer.retainedUntil())
+        .build();
+  }
+
+  private static SentAnswer toSentAnswer(Question question, Answer answer) {
+    return SentAnswer.builder()
+        .questionId(answer.questionId())
+        .to(question.from())
+        .textLength(answer.text().length())
+        .createdAt(answer.createdAt())
+        .retainedUntil(answer.retainedUntil())
+        .build();
   }
 
   @Builder

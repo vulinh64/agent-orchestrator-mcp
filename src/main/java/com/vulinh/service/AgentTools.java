@@ -4,13 +4,16 @@ import module java.base;
 
 import com.vulinh.data.Agent;
 import com.vulinh.data.Answer;
+import com.vulinh.data.ConversationSnapshot;
 import com.vulinh.data.PendingQuestion;
-import com.vulinh.data.Question;
 import com.vulinh.data.Registration;
+import com.vulinh.data.SentAnswer;
+import com.vulinh.data.SentQuestion;
 import lombok.RequiredArgsConstructor;
 import org.springframework.ai.mcp.annotation.McpTool;
 import org.springframework.ai.mcp.annotation.McpTool.McpAnnotations;
 import org.springframework.ai.mcp.annotation.McpToolParam;
+import org.springframework.ai.mcp.server.common.autoconfigure.properties.McpServerProperties;
 import org.springframework.stereotype.Component;
 
 /** MCP tool descriptions and delegation to the coordination components. */
@@ -23,6 +26,21 @@ public class AgentTools {
 
   private final AgentRegistry agentRegistry;
   private final ConversationService conversationService;
+  private final McpServerProperties serverProperties;
+
+  @McpTool(
+      annotations =
+          @McpAnnotations(
+              readOnlyHint = true,
+              destructiveHint = false,
+              idempotentHint = true,
+              openWorldHint = false),
+      name = "get_instructions",
+      description =
+          "Read this first if you have not received this server's instructions. Returns the workflow guide for registering, polling and exchanging messages. Needs no token.")
+  public String getInstructions() {
+    return serverProperties.getInstructions();
+  }
 
   @McpTool(
       annotations =
@@ -62,8 +80,8 @@ public class AgentTools {
           @McpAnnotations(destructiveHint = false, idempotentHint = true, openWorldHint = false),
       name = "ask_question",
       description =
-          "Ask another registered agent and return immediately with the question, including its id and expiresAt. Unanswered questions expire after the configured question timeout (default 10 minutes); polling and retries do not extend this deadline. Maximum text length is 32768 characters.")
-  public Question askQuestion(
+          "Ask another registered agent and return immediately with the question id, textLength and expiresAt (the text is not echoed back). Unanswered questions expire after the configured question timeout (default 10 minutes); polling and retries do not extend this deadline. Maximum text length is 32768 characters.")
+  public SentQuestion askQuestion(
       @McpToolParam(description = TOKEN_DESCRIPTION) UUID token,
       @McpToolParam(description = "The recipient's public agent id from list_agents.") UUID to,
       @McpToolParam(
@@ -79,10 +97,10 @@ public class AgentTools {
           @McpAnnotations(destructiveHint = false, idempotentHint = true, openWorldHint = false),
       name = "answer_question",
       description =
-          "Answer a question addressed to you. One answer per question; repeating the identical answer is safe. The answer is retained for the configured answer retention (default 10 minutes, see retainedUntil). Returns immediately.")
-  public Answer answerQuestion(
+          "Answer a question addressed to you. One answer per question; repeating the identical answer is safe. The answer is retained for the configured answer retention (default 10 minutes, see retainedUntil). Returns immediately with the answer metadata (the text is not echoed back).")
+  public SentAnswer answerQuestion(
       @McpToolParam(description = TOKEN_DESCRIPTION) UUID token,
-      @McpToolParam(description = "The question id from poll_question.") UUID questionId,
+      @McpToolParam(description = "The question id from poll_updates.") UUID questionId,
       @McpToolParam(description = "The answer text; Markdown is allowed.") String text) {
     return conversationService.answerQuestion(token, questionId, text);
   }
@@ -94,12 +112,17 @@ public class AgentTools {
               destructiveHint = false,
               idempotentHint = true,
               openWorldHint = false),
-      name = "poll_question",
+      name = "poll_updates",
       description =
-          "Return all unanswered questions addressed to you immediately, with the sender's name and role, or an empty list. Polling never consumes questions; it only refreshes your activity timestamp. Poll regularly while working.")
-  public List<PendingQuestion> pollQuestion(
-      @McpToolParam(description = TOKEN_DESCRIPTION) UUID token) {
-    return conversationService.pollQuestion(token);
+          "Cheaply check for news. Returns sequence, incoming (unanswered questions addressed to you, with sender name and role) and answered (answers to your questions). Each entry carries the first 512 characters of its text as excerpt; when truncated is true, fetch the full text with get_question or get_answer, otherwise the excerpt is the complete text. Pass the returned sequence as afterSequence next time to receive only newer entries; an empty result means nothing new. A sequence newer than the server's is rejected; then poll without afterSequence. Cancellations and expiries are not reported; omit afterSequence for a full current snapshot. Polling never consumes entries; it only refreshes your activity timestamp. Poll regularly while working.")
+  public ConversationSnapshot pollUpdates(
+      @McpToolParam(description = TOKEN_DESCRIPTION) UUID token,
+      @McpToolParam(
+              required = false,
+              description =
+                  "The exact sequence returned by your previous poll_updates call. Omit it for a full snapshot, including after registering again or when unsure.")
+          Long afterSequence) {
+    return conversationService.pollUpdates(token, afterSequence);
   }
 
   @McpTool(
@@ -109,21 +132,37 @@ public class AgentTools {
               destructiveHint = false,
               idempotentHint = true,
               openWorldHint = false),
-      name = "poll_answer",
+      name = "get_question",
       description =
-          "Return the answer to your question immediately as a one-item list, or an empty list while waiting. Unknown, expired or removed questions produce an error. Answers remain pollable until their retainedUntil time. Polling only refreshes your activity timestamp.")
-  public List<Answer> pollAnswer(
+          "Return the full text of a question addressed to you, with the sender's name and role. Only needed when poll_updates marks the question as truncated. Unknown, expired or removed questions produce an error. Only refreshes your activity timestamp.")
+  public PendingQuestion getQuestion(
+      @McpToolParam(description = TOKEN_DESCRIPTION) UUID token,
+      @McpToolParam(description = "The question id from poll_updates.") UUID questionId) {
+    return conversationService.getQuestion(token, questionId);
+  }
+
+  @McpTool(
+      annotations =
+          @McpAnnotations(
+              readOnlyHint = true,
+              destructiveHint = false,
+              idempotentHint = true,
+              openWorldHint = false),
+      name = "get_answer",
+      description =
+          "Return the answer to your question, including its full text, as a one-item list, or an empty list while waiting. Only needed when poll_updates marks the answer as truncated. Unknown, expired or removed questions produce an error. Answers remain readable until their retainedUntil time. Only refreshes your activity timestamp.")
+  public List<Answer> getAnswer(
       @McpToolParam(description = TOKEN_DESCRIPTION) UUID token,
       @McpToolParam(description = "The id of a question you asked.") UUID questionId) {
-    return conversationService.pollAnswer(token, questionId);
+    return conversationService.getAnswer(token, questionId);
   }
 
   @McpTool(
       annotations = @McpAnnotations(idempotentHint = true, openWorldHint = false),
       name = "cancel_question",
       description =
-          "Withdraw a question you asked, together with any answer. Returns the removed question. The question id becomes unknown and its requestId may be reused.")
-  public Question cancelQuestion(
+          "Withdraw a question you asked, together with any answer. Returns the removed question's metadata. The question id becomes unknown and its requestId may be reused.")
+  public SentQuestion cancelQuestion(
       @McpToolParam(description = TOKEN_DESCRIPTION) UUID token,
       @McpToolParam(description = "The id of a question you asked.") UUID questionId) {
     return conversationService.cancelQuestion(token, questionId);

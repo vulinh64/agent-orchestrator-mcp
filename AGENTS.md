@@ -2,11 +2,15 @@
 
 * `agent-orchestrator-mcp` is a custom Model Context Protocol (MCP) server for AI agents. At a high level, it will let agents register themselves and communicate with one another through the server.
 
-* The server implements in-memory agent registration and question/answer messaging through eight Spring AI tools (default: stateless HTTP MCP endpoint `/mcp`): `register`, `list_agents`, `ask_question`, `answer_question`, `poll_question`, `poll_answer`, `cancel_question`, and `unregister`.
+* The server implements in-memory agent registration and question/answer messaging through ten Spring AI tools (default: stateless HTTP MCP endpoint `/mcp`): `get_instructions`, `register`, `list_agents`, `ask_question`, `answer_question`, `poll_updates`, `get_question`, `get_answer`, `cancel_question`, and `unregister`.
+
+* Client-neutral workflow guidance for any MCP-capable agent lives in one place, `spring.ai.mcp.server.instructions` in `application.yaml`. It is delivered through the standard MCP `initialize` result (`instructions`) and, for clients that do not surface server instructions, through the token-free, parameterless `get_instructions` tool, which returns the same text from `McpServerProperties`. Eviction timeouts are interpolated from `mcp.eviction.*`; the excerpt length (512) and text limit (32768) are written literally and must be kept in sync with `ConversationService`. Keep the guide free of client-specific wording, and update it whenever the tool workflow changes.
+
+* To save tokens, full message texts are never returned in bulk. `poll_updates` returns a `ConversationSnapshot` whose `QuestionHeader`/`AnswerHeader` entries carry `textLength`, an `excerpt` of at most `ConversationService.EXCERPT_LENGTH` (512) Java characters, and an explicit `truncated` flag. Short texts are therefore complete in the snapshot; only truncated ones need `get_question` (recipient only, returns `PendingQuestion`) or `get_answer` (sender only). `TextUtils.excerpt` never splits a surrogate pair (the excerpt is then one character shorter). Write tools do not echo texts back: `ask_question` and `cancel_question` return `SentQuestion`, `answer_question` returns `SentAnswer`; each carries `textLength` instead.
 
 * Polls return immediately; no long polling or push delivery. Tools use `@McpTool` and are discovered automatically by the Spring AI MCP annotation scanner. Do not register a `MethodToolCallbackProvider` for them. Every tool parameter carries an `@McpToolParam` description.
 
-* Discovery and polling advertise read-only hints (polls only refresh the caller's activity timestamp). `register`, `ask_question`, and `answer_question` advertise idempotent, non-destructive behavior; `cancel_question` and `unregister` advertise idempotent, destructive behavior. All tools operate on this server's in-memory state.
+* Instructions, discovery, polling, and the `get_*` fetch tools advertise read-only hints (polls and fetches only refresh the caller's activity timestamp; `get_instructions` and `list_agents` touch no agent state). `register`, `ask_question`, and `answer_question` advertise idempotent, non-destructive behavior; `cancel_question` and `unregister` advertise idempotent, destructive behavior. All tools operate on this server's in-memory state.
 
 ## Connection configuration
 
@@ -36,7 +40,7 @@
 
 * Agents idle for at least the configured agent idle timeout (default 10 minutes) are evicted together with their registration request IDs and tokens, freeing names and capacity. `unregister` removes an agent immediately in the same way.
 
-* Registration retries and calls with a valid caller token to ask, answer, cancel, or poll refresh activity (including calls that subsequently fail validation). Listing agents and receiving messages do not refresh activity. Polls keep shared conversation read locks.
+* Registration retries and calls with a valid caller token to ask, answer, cancel, poll, or fetch refresh activity (including calls that subsequently fail validation). Listing agents and receiving messages do not refresh activity. Polls and fetches keep shared conversation read locks.
 
 * Agent activity is stored as an Instant on the immutable Agent record and updated using its wither under the agent write lock. `AgentRegistry` keeps a private `Entry` record per agent (agent, token, registration request ID, normalized requested name) plus request-ID and token indexes, so retries return the current registration and token.
 
@@ -48,7 +52,7 @@
 
 * `cancel_question` lets the sender remove its question and any answer at any time before expiry.
 
-* An evicted or unregistered agent must register again and receives a new UUID and token, which cannot access removed conversations. There is no persistence. Answered questions no longer appear in `poll_question`, but their answers remain pollable until `retainedUntil`. `poll_question` returns `PendingQuestion` records including the sender's name and role.
+* An evicted or unregistered agent must register again and receives a new UUID and token, which cannot access removed conversations. There is no persistence. Answered questions no longer appear in `poll_updates` `incoming`, but their answers stay in the sender's `answered` list and remain readable through `get_answer` until `retainedUntil`. `QuestionHeader` and `PendingQuestion` include the sender's name and role.
 
 * Limits count retained entries, including answered questions.
 
@@ -78,7 +82,9 @@
 
 * Reuse the same request ID and identical payload on retries; conflicting reuse fails. Answers are immutable and retryable with identical text.
 
-* Poll answers by question ID: an empty list means waiting, a one-item list means answered, and an unknown ID produces an error. Polling questions returns all pending questions as a batch.
+* `ConversationService` keeps a monotonic change counter, incremented under the conversation write lock whenever a question or answer is created; per-entry change numbers live in internal maps (not on the DTOs) and are removed by the shared removal helper. `poll_updates` returns the current counter as `sequence`, `incoming` (unanswered, unexpired questions to the caller) and `answered` (unexpired answers to the caller's questions). With optional `afterSequence`, only entries created after that number are returned; negative values and values above the current counter (stale or invented cursors that would silently hide entries) are rejected, the latter with a hint to poll without `afterSequence`. Removals (cancellation, expiry, eviction) do not advance the counter and are not reported; omitting `afterSequence` returns the full current snapshot.
+
+* Fetch answers by question ID with `get_answer`: an empty list means waiting, a one-item list means answered, and an unknown ID produces an error.
 
 ## Trust and deployment
 
@@ -108,7 +114,7 @@
 
 * `src/main/java/com/vulinh/data/`: agent, question, and answer DTO records.
 
-* `src/main/java/com/vulinh/data/`: also `Registration` (with token) and `PendingQuestion` (with sender name and role).
+* `src/main/java/com/vulinh/data/`: also `Registration` (with token), `PendingQuestion` (with sender name and role), the excerpt-carrying `ConversationSnapshot`, `QuestionHeader`, and `AnswerHeader`, and the text-free write results `SentQuestion` and `SentAnswer`.
 
 * `src/main/java/com/vulinh/config/`: configuration properties (banner, eviction, security), the `Clock` bean, the startup banner, and `McpOriginFilter`.
 
@@ -116,7 +122,7 @@
 
 * `src/main/java/com/vulinh/service/`: MCP bridge, agent registry, conversation service, scheduled eviction, and shared internal validation.
 
-* `src/main/resources/application.yaml`: application name, bind address, HTTP port, forwarded headers, MCP, banner, and eviction settings.
+* `src/main/resources/application.yaml`: application name, bind address, HTTP port, forwarded headers, MCP (including the agent instructions), banner, and eviction settings.
 
 * `Dockerfile`: application build and minimal Java runtime image.
 

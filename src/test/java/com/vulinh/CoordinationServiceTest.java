@@ -6,11 +6,14 @@ import module java.base;
 
 import com.vulinh.config.McpEvictionProperties;
 import com.vulinh.data.Agent;
+import com.vulinh.data.AnswerHeader;
 import com.vulinh.data.PendingQuestion;
-import com.vulinh.data.Question;
+import com.vulinh.data.QuestionHeader;
 import com.vulinh.data.Registration;
+import com.vulinh.data.SentQuestion;
 import com.vulinh.service.AgentRegistry;
 import com.vulinh.service.ConversationService;
+import com.vulinh.utils.TextUtils;
 import org.junit.jupiter.api.Test;
 
 class CoordinationServiceTest {
@@ -78,8 +81,8 @@ class CoordinationServiceTest {
       }
 
       assertEquals(1, accepted);
-      assertEquals(1, conversations.pollAnswer(sender.token(), questionId).size());
-      assertTrue(conversations.pollQuestion(recipient.token()).isEmpty());
+      assertEquals(1, conversations.getAnswer(sender.token(), questionId).size());
+      assertTrue(incoming(recipient).isEmpty());
     }
   }
 
@@ -106,18 +109,20 @@ class CoordinationServiceTest {
                                     new UUID(0, index),
                                     "contract?");
 
-                            conversations.pollQuestion(recipient.token());
+                            conversations.pollUpdates(recipient.token(), null);
 
                             assertTrue(
-                                conversations.pollAnswer(sender.token(), question.id()).isEmpty());
+                                conversations.getAnswer(sender.token(), question.id()).isEmpty());
 
-                            var answer =
-                                conversations.answerQuestion(
-                                    recipient.token(), question.id(), "contract");
+                            conversations.answerQuestion(
+                                recipient.token(), question.id(), "contract");
 
                             assertEquals(
-                                List.of(answer),
-                                conversations.pollAnswer(sender.token(), question.id()));
+                                "contract",
+                                conversations
+                                    .getAnswer(sender.token(), question.id())
+                                    .getFirst()
+                                    .text());
 
                             return null;
                           })
@@ -129,7 +134,7 @@ class CoordinationServiceTest {
     }
 
     assertEquals(130, registry.listAgents().size());
-    assertTrue(conversations.pollQuestion(recipient.token()).isEmpty());
+    assertTrue(incoming(recipient).isEmpty());
   }
 
   @Test
@@ -189,7 +194,7 @@ class CoordinationServiceTest {
             .name());
 
     assertEquals(3, registry.listAgents().size());
-    assertTrue(conversations.pollQuestion(backend.token()).isEmpty());
+    assertTrue(incoming(backend).isEmpty());
 
     var question =
         conversations.askQuestion(
@@ -200,6 +205,20 @@ class CoordinationServiceTest {
         conversations.askQuestion(
             frontend.token(), backend.id(), requestId, "What is the response?"));
     assertEquals(question.createdAt().plus(Duration.ofMinutes(10)), question.expiresAt());
+    assertEquals("What is the response?".length(), question.textLength());
+
+    var header =
+        QuestionHeader.builder()
+            .id(question.id())
+            .from(frontend.id())
+            .fromName("frontend")
+            .fromRole("ui")
+            .textLength("What is the response?".length())
+            .excerpt("What is the response?")
+            .truncated(false)
+            .createdAt(question.createdAt())
+            .expiresAt(question.expiresAt())
+            .build();
 
     var pending =
         PendingQuestion.builder()
@@ -211,9 +230,14 @@ class CoordinationServiceTest {
             .expiresAt(question.expiresAt())
             .build();
 
-    assertEquals(List.of(pending), conversations.pollQuestion(backend.token()));
-    assertEquals(List.of(pending), conversations.pollQuestion(backend.token()));
-    assertTrue(conversations.pollAnswer(frontend.token(), question.id()).isEmpty());
+    assertEquals(List.of(header), incoming(backend));
+    assertEquals(List.of(header), incoming(backend));
+    assertEquals(pending, conversations.getQuestion(backend.token(), question.id()));
+    assertTrue(conversations.getAnswer(frontend.token(), question.id()).isEmpty());
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> conversations.getQuestion(frontend.token(), question.id()));
 
     assertThrows(
         IllegalArgumentException.class,
@@ -221,21 +245,158 @@ class CoordinationServiceTest {
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> conversations.pollAnswer(backend.token(), question.id()));
+        () -> conversations.getAnswer(backend.token(), question.id()));
 
     var answer = conversations.answerQuestion(backend.token(), question.id(), "{id: string}");
 
     assertEquals(
         answer, conversations.answerQuestion(backend.token(), question.id(), "{id: string}"));
     assertEquals(answer.createdAt().plus(Duration.ofMinutes(10)), answer.retainedUntil());
+    assertEquals("{id: string}".length(), answer.textLength());
 
     assertThrows(
         IllegalArgumentException.class,
         () -> conversations.answerQuestion(backend.token(), question.id(), "different"));
 
-    assertTrue(conversations.pollQuestion(backend.token()).isEmpty());
-    assertEquals(List.of(answer), conversations.pollAnswer(frontend.token(), question.id()));
-    assertEquals(List.of(answer), conversations.pollAnswer(frontend.token(), question.id()));
+    assertTrue(incoming(backend).isEmpty());
+
+    var answered = conversations.pollUpdates(frontend.token(), null).answered();
+
+    assertEquals(
+        List.of(
+            AnswerHeader.builder()
+                .questionId(question.id())
+                .from(backend.id())
+                .textLength("{id: string}".length())
+                .excerpt("{id: string}")
+                .truncated(false)
+                .createdAt(answer.createdAt())
+                .retainedUntil(answer.retainedUntil())
+                .build()),
+        answered);
+    assertEquals(frontend.id(), answer.to());
+
+    var fetched = conversations.getAnswer(frontend.token(), question.id());
+
+    assertEquals(1, fetched.size());
+    assertEquals("{id: string}", fetched.getFirst().text());
+    assertEquals(answer.createdAt(), fetched.getFirst().createdAt());
+    assertEquals(fetched, conversations.getAnswer(frontend.token(), question.id()));
+  }
+
+  @Test
+  void snapshotsCarryExcerptsAndCursorsReturnOnlyNewerEntries() {
+    var sender = register("sender");
+    var recipient = register("recipient");
+
+    var empty = conversations.pollUpdates(recipient.token(), null);
+
+    assertEquals(0, empty.sequence());
+    assertTrue(empty.incoming().isEmpty());
+    assertTrue(empty.answered().isEmpty());
+
+    var first = conversations.askQuestion(sender.token(), recipient.id(), UUID.randomUUID(), "a");
+    var afterFirst = conversations.pollUpdates(recipient.token(), null);
+
+    assertEquals(1, afterFirst.sequence());
+    assertEquals(
+        List.of(first.id()), afterFirst.incoming().stream().map(QuestionHeader::id).toList());
+    assertEquals("a", afterFirst.incoming().getFirst().excerpt());
+    assertFalse(afterFirst.incoming().getFirst().truncated());
+
+    var nothingNew = conversations.pollUpdates(recipient.token(), afterFirst.sequence());
+
+    assertEquals(afterFirst.sequence(), nothingNew.sequence());
+    assertTrue(nothingNew.incoming().isEmpty());
+    assertTrue(nothingNew.answered().isEmpty());
+
+    var second = conversations.askQuestion(sender.token(), recipient.id(), UUID.randomUUID(), "b");
+    var delta = conversations.pollUpdates(recipient.token(), afterFirst.sequence());
+
+    assertEquals(2, delta.sequence());
+    assertEquals(List.of(second.id()), delta.incoming().stream().map(QuestionHeader::id).toList());
+
+    var senderCursor = conversations.pollUpdates(sender.token(), null).sequence();
+    conversations.answerQuestion(recipient.token(), first.id(), "answer");
+    var senderDelta = conversations.pollUpdates(sender.token(), senderCursor);
+
+    assertEquals(
+        List.of(first.id()),
+        senderDelta.answered().stream().map(AnswerHeader::questionId).toList());
+    assertEquals("answer", senderDelta.answered().getFirst().excerpt());
+    assertTrue(senderDelta.incoming().isEmpty());
+    assertEquals(
+        List.of(first.id()),
+        conversations.pollUpdates(sender.token(), null).answered().stream()
+            .map(AnswerHeader::questionId)
+            .toList());
+    assertEquals(
+        List.of(second.id()), incoming(recipient).stream().map(QuestionHeader::id).toList());
+
+    conversations.cancelQuestion(sender.token(), second.id());
+
+    assertTrue(incoming(recipient).isEmpty());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> conversations.getQuestion(recipient.token(), second.id()));
+    assertThrows(
+        IllegalArgumentException.class, () -> conversations.pollUpdates(recipient.token(), -1L));
+    assertEquals(3, conversations.pollUpdates(recipient.token(), 3L).sequence());
+
+    var stale =
+        assertThrows(
+            IllegalArgumentException.class, () -> conversations.pollUpdates(recipient.token(), 4L));
+
+    assertTrue(stale.getMessage().contains("resync"), stale.getMessage());
+  }
+
+  @Test
+  void longTextsAreTruncatedInSnapshotsAndFetchedInFull() {
+    var sender = register("sender");
+    var recipient = register("recipient");
+    var limit = ConversationService.EXCERPT_LENGTH;
+    var exact = "e".repeat(limit);
+    var longText = "q".repeat(limit + 100);
+
+    var exactQuestion =
+        conversations.askQuestion(sender.token(), recipient.id(), UUID.randomUUID(), exact);
+    var longQuestion =
+        conversations.askQuestion(sender.token(), recipient.id(), UUID.randomUUID(), longText);
+
+    var headers = incoming(recipient);
+
+    assertEquals(exact, headers.get(0).excerpt());
+    assertFalse(headers.get(0).truncated());
+    assertEquals("q".repeat(limit), headers.get(1).excerpt());
+    assertTrue(headers.get(1).truncated());
+    assertEquals(limit + 100, headers.get(1).textLength());
+    assertEquals(longText, conversations.getQuestion(recipient.token(), longQuestion.id()).text());
+
+    var longAnswer = "a".repeat(limit + 1);
+
+    conversations.answerQuestion(recipient.token(), exactQuestion.id(), longAnswer);
+
+    var answered = conversations.pollUpdates(sender.token(), null).answered().getFirst();
+
+    assertEquals("a".repeat(limit), answered.excerpt());
+    assertTrue(answered.truncated());
+    assertEquals(
+        longAnswer, conversations.getAnswer(sender.token(), exactQuestion.id()).getFirst().text());
+  }
+
+  @Test
+  void excerptsNeverSplitSurrogatePairs() {
+    var emoji = "😀";
+    var text = "x".repeat(ConversationService.EXCERPT_LENGTH - 1) + emoji + "tail";
+    var excerpt = TextUtils.excerpt(text, ConversationService.EXCERPT_LENGTH);
+
+    assertEquals("x".repeat(ConversationService.EXCERPT_LENGTH - 1), excerpt);
+    assertEquals("short", TextUtils.excerpt("short", ConversationService.EXCERPT_LENGTH));
+    assertEquals(
+        "x".repeat(ConversationService.EXCERPT_LENGTH - 2) + emoji,
+        TextUtils.excerpt(
+            "x".repeat(ConversationService.EXCERPT_LENGTH - 2) + emoji + "tail",
+            ConversationService.EXCERPT_LENGTH));
   }
 
   @Test
@@ -247,7 +408,8 @@ class CoordinationServiceTest {
     assertEquals(agent.token(), registry.register(requestId, "agent", "role").token());
 
     var error =
-        assertThrows(IllegalArgumentException.class, () -> conversations.pollQuestion(agent.id()));
+        assertThrows(
+            IllegalArgumentException.class, () -> conversations.pollUpdates(agent.id(), null));
 
     assertTrue(error.getMessage().startsWith("Unknown agent token"), error.getMessage());
     assertThrows(
@@ -255,9 +417,9 @@ class CoordinationServiceTest {
         () -> conversations.askQuestion(agent.id(), agent.id(), UUID.randomUUID(), "hello"));
     assertEquals(
         "token must be a UUID",
-        assertThrows(IllegalArgumentException.class, () -> conversations.pollQuestion(null))
+        assertThrows(IllegalArgumentException.class, () -> conversations.pollUpdates(null, null))
             .getMessage());
-    assertTrue(conversations.pollQuestion(agent.token()).isEmpty());
+    assertTrue(incoming(agent).isEmpty());
   }
 
   @Test
@@ -326,7 +488,11 @@ class CoordinationServiceTest {
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> conversations.pollAnswer(agent.token(), UUID.randomUUID()));
+        () -> conversations.getAnswer(agent.token(), UUID.randomUUID()));
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> conversations.getQuestion(agent.token(), UUID.randomUUID()));
 
     assertThrows(
         IllegalArgumentException.class,
@@ -338,7 +504,7 @@ class CoordinationServiceTest {
         IllegalArgumentException.class,
         () -> conversations.askQuestion(agent.token(), agent.id(), requestId, "changed"));
 
-    assertEquals(1, conversations.pollQuestion(agent.token()).size());
+    assertEquals(1, incoming(agent).size());
   }
 
   @Test
@@ -401,7 +567,7 @@ class CoordinationServiceTest {
   void questionLimitStillAllowsAnswersAndRetries() {
     var recipient = register("recipient");
     var senders = new ArrayList<Registration>();
-    Question first = null;
+    SentQuestion first = null;
 
     for (int index = 0; index < ConversationService.MAX_ENTRIES; index++) {
       if (index % ConversationService.MAX_QUESTIONS_PER_SENDER == 0) {
@@ -423,20 +589,20 @@ class CoordinationServiceTest {
         IllegalStateException.class,
         () -> conversations.askQuestion(fresh.token(), recipient.id(), UUID.randomUUID(), "x"));
 
-    assertEquals(
-        ConversationService.MAX_ENTRIES, conversations.pollQuestion(recipient.token()).size());
+    assertEquals(ConversationService.MAX_ENTRIES, incoming(recipient).size());
     assertEquals(
         first,
         conversations.askQuestion(
             senders.getFirst().token(), recipient.id(), new UUID(0, 0), "hello"));
 
-    for (var question : conversations.pollQuestion(recipient.token())) {
+    for (var question : incoming(recipient)) {
       conversations.answerQuestion(recipient.token(), question.id(), "answer");
     }
 
     assertEquals(
-        "answer", conversations.answerQuestion(recipient.token(), first.id(), "answer").text());
-    assertTrue(conversations.pollQuestion(recipient.token()).isEmpty());
+        "answer".length(),
+        conversations.answerQuestion(recipient.token(), first.id(), "answer").textLength());
+    assertTrue(incoming(recipient).isEmpty());
   }
 
   @Test
@@ -455,7 +621,7 @@ class CoordinationServiceTest {
     assertEquals(question, conversations.cancelQuestion(sender.token(), question.id()));
     assertThrows(
         IllegalArgumentException.class,
-        () -> conversations.pollAnswer(sender.token(), question.id()));
+        () -> conversations.getAnswer(sender.token(), question.id()));
     assertThrows(
         IllegalArgumentException.class,
         () -> conversations.cancelQuestion(sender.token(), question.id()));
@@ -465,8 +631,7 @@ class CoordinationServiceTest {
 
     assertNotEquals(question.id(), replacement.id());
     assertEquals(
-        List.of(replacement.id()),
-        conversations.pollQuestion(recipient.token()).stream().map(PendingQuestion::id).toList());
+        List.of(replacement.id()), incoming(recipient).stream().map(QuestionHeader::id).toList());
   }
 
   @Test
@@ -481,12 +646,13 @@ class CoordinationServiceTest {
 
     assertEquals(leaving.id(), conversations.unregister(leaving.token()).id());
     assertEquals(List.of(staying.id()), registry.listAgents().stream().map(Agent::id).toList());
-    assertThrows(IllegalArgumentException.class, () -> conversations.pollQuestion(leaving.token()));
+    assertThrows(
+        IllegalArgumentException.class, () -> conversations.pollUpdates(leaving.token(), null));
     assertThrows(IllegalArgumentException.class, () -> conversations.unregister(leaving.token()));
-    assertTrue(conversations.pollQuestion(staying.token()).isEmpty());
+    assertTrue(incoming(staying).isEmpty());
     assertThrows(
         IllegalArgumentException.class,
-        () -> conversations.pollAnswer(staying.token(), incoming.id()));
+        () -> conversations.getAnswer(staying.token(), incoming.id()));
     assertThrows(
         IllegalArgumentException.class,
         () -> conversations.answerQuestion(staying.token(), outgoing.id(), "late"));
@@ -500,5 +666,9 @@ class CoordinationServiceTest {
 
   private Registration register(String name) {
     return registry.register(UUID.randomUUID(), name, "role");
+  }
+
+  private List<QuestionHeader> incoming(Registration agent) {
+    return conversations.pollUpdates(agent.token(), null).incoming();
   }
 }
