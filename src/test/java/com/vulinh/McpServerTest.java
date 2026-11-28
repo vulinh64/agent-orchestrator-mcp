@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import module java.base;
 import module java.net.http;
 
+import com.vulinh.service.ConversationService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -12,7 +13,14 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+// Eviction settings are pinned so environment variables cannot change the rendered instructions.
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = {
+      "mcp.eviction.question-timeout=45s",
+      "mcp.eviction.answer-retention=90s",
+      "mcp.eviction.agent-idle-timeout=10m"
+    })
 class McpServerTest {
 
   private static final Set<String> TOOLS =
@@ -89,8 +97,32 @@ class McpServerTest {
               .stringValue("");
 
       assertTrue(instructions.contains("poll_updates"), instructions);
-      assertTrue(instructions.contains("expire 10m after creation"), instructions);
-      assertFalse(instructions.contains("${"), instructions);
+      assertTrue(instructions.contains("expire 45 seconds after creation"), instructions);
+      assertTrue(instructions.contains("kept for 1 minute 30 seconds"), instructions);
+      assertTrue(instructions.contains("inactive for 10 minutes"), instructions);
+      assertTrue(
+          instructions.contains("first " + ConversationService.EXCERPT_LENGTH + " characters"),
+          instructions);
+      assertTrue(
+          instructions.contains("up to " + ConversationService.MAX_TEXT_LENGTH + " characters"),
+          instructions);
+      assertFalse(instructions.contains("{") || instructions.contains("}"), instructions);
+
+      var descriptions = new HashMap<String, String>();
+
+      for (var tool :
+          mapper.readTree(post(client, TOOLS_LIST).body()).path("result").path("tools")) {
+        descriptions.put(tool.path("name").stringValue(), tool.path("description").stringValue());
+      }
+
+      assertTrue(
+          descriptions
+              .get("poll_updates")
+              .contains("first " + ConversationService.EXCERPT_LENGTH + " characters"));
+      assertTrue(
+          descriptions
+              .get("ask_question")
+              .contains(ConversationService.MAX_TEXT_LENGTH + " characters"));
 
       var response = toolCall(client, "get_instructions", Map.of());
 

@@ -258,6 +258,12 @@ class CoordinationServiceTest {
         IllegalArgumentException.class,
         () -> conversations.answerQuestion(backend.token(), question.id(), "different"));
 
+    var answeredError =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> conversations.getQuestion(backend.token(), question.id()));
+
+    assertTrue(answeredError.getMessage().startsWith("Question already answered"));
     assertTrue(incoming(backend).isEmpty());
 
     var answered = conversations.pollUpdates(frontend.token(), null).answered();
@@ -290,15 +296,16 @@ class CoordinationServiceTest {
     var recipient = register("recipient");
 
     var empty = conversations.pollUpdates(recipient.token(), null);
+    var base = empty.sequence();
 
-    assertEquals(0, empty.sequence());
+    assertEquals(ChronoUnit.MICROS.between(Instant.EPOCH, clock.instant()), base);
     assertTrue(empty.incoming().isEmpty());
     assertTrue(empty.answered().isEmpty());
 
     var first = conversations.askQuestion(sender.token(), recipient.id(), UUID.randomUUID(), "a");
     var afterFirst = conversations.pollUpdates(recipient.token(), null);
 
-    assertEquals(1, afterFirst.sequence());
+    assertEquals(base + 1, afterFirst.sequence());
     assertEquals(
         List.of(first.id()), afterFirst.incoming().stream().map(QuestionHeader::id).toList());
     assertEquals("a", afterFirst.incoming().getFirst().excerpt());
@@ -313,7 +320,7 @@ class CoordinationServiceTest {
     var second = conversations.askQuestion(sender.token(), recipient.id(), UUID.randomUUID(), "b");
     var delta = conversations.pollUpdates(recipient.token(), afterFirst.sequence());
 
-    assertEquals(2, delta.sequence());
+    assertEquals(base + 2, delta.sequence());
     assertEquals(List.of(second.id()), delta.incoming().stream().map(QuestionHeader::id).toList());
 
     var senderCursor = conversations.pollUpdates(sender.token(), null).sequence();
@@ -341,13 +348,58 @@ class CoordinationServiceTest {
         () -> conversations.getQuestion(recipient.token(), second.id()));
     assertThrows(
         IllegalArgumentException.class, () -> conversations.pollUpdates(recipient.token(), -1L));
-    assertEquals(3, conversations.pollUpdates(recipient.token(), 3L).sequence());
+    assertEquals(base + 3, conversations.pollUpdates(recipient.token(), base + 3).sequence());
+    assertEquals(base + 3, conversations.pollUpdates(recipient.token(), base).sequence());
 
     var stale =
         assertThrows(
-            IllegalArgumentException.class, () -> conversations.pollUpdates(recipient.token(), 4L));
+            IllegalArgumentException.class,
+            () -> conversations.pollUpdates(recipient.token(), base + 4));
 
     assertTrue(stale.getMessage().contains("resync"), stale.getMessage());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> conversations.pollUpdates(recipient.token(), base - 1));
+  }
+
+  @Test
+  void cursorsFromAnEarlierServerRunAreRejectedAfterRestart() {
+    var sender = register("sender");
+    var recipient = register("recipient");
+
+    for (int index = 0; index < 50; index++) {
+      conversations.askQuestion(sender.token(), recipient.id(), UUID.randomUUID(), "old");
+    }
+
+    var oldCursor = conversations.pollUpdates(recipient.token(), null).sequence();
+
+    // Simulate a restart: fresh in-memory state, later start time.
+    clock.advance(Duration.ofSeconds(1));
+
+    var restartedRegistry = new AgentRegistry(properties, clock);
+    var restarted = new ConversationService(properties, restartedRegistry, clock);
+    var newSender = restartedRegistry.register(UUID.randomUUID(), "sender", "role");
+    var newRecipient = restartedRegistry.register(UUID.randomUUID(), "recipient", "role");
+
+    for (int index = 0; index < 60; index++) {
+      restarted.askQuestion(newSender.token(), newRecipient.id(), UUID.randomUUID(), "new");
+    }
+
+    var error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> restarted.pollUpdates(newRecipient.token(), oldCursor));
+
+    assertTrue(error.getMessage().contains("resync"), error.getMessage());
+    assertEquals(60, restarted.pollUpdates(newRecipient.token(), null).incoming().size());
+  }
+
+  @Test
+  void durationsAreDescribedInWords() {
+    assertEquals("10 minutes", TextUtils.describe(Duration.ofMinutes(10)));
+    assertEquals("1 minute 30 seconds", TextUtils.describe(Duration.ofSeconds(90)));
+    assertEquals("600 milliseconds", TextUtils.describe(Duration.ofMillis(600)));
+    assertEquals("1 day 1 hour", TextUtils.describe(Duration.ofHours(25)));
   }
 
   @Test

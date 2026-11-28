@@ -19,13 +19,11 @@ import com.vulinh.data.SentQuestion;
 import com.vulinh.utils.TextUtils;
 import lombok.Builder;
 import lombok.Locked;
-import lombok.RequiredArgsConstructor;
 import lombok.With;
 import org.springframework.stereotype.Service;
 
 /** Owns conversations; nested locking is always conversation lock then agent registry lock. */
 @Service
-@RequiredArgsConstructor
 public class ConversationService {
 
   public static final int MAX_ENTRIES = 8912;
@@ -48,7 +46,19 @@ public class ConversationService {
   // Change numbers assigned when a question or answer is created; drive poll_updates cursors.
   private final Map<UUID, Long> questionSequences = new HashMap<>();
   private final Map<UUID, Long> answerSequences = new HashMap<>();
+  // The counter starts at the startup time in microseconds, so cursors from an earlier server run
+  // fall below this run's range and are rejected instead of silently hiding new entries.
+  private final long sequenceOrigin;
   private long sequence;
+
+  public ConversationService(
+      McpEvictionProperties evictionProperties, AgentRegistry agentRegistry, Clock clock) {
+    this.evictionProperties = evictionProperties;
+    this.agentRegistry = agentRegistry;
+    this.clock = clock;
+    this.sequenceOrigin = ChronoUnit.MICROS.between(Instant.EPOCH, clock.instant());
+    this.sequence = sequenceOrigin;
+  }
 
   @Locked.Write("conversationsLock")
   public SentQuestion askQuestion(UUID token, UUID to, UUID requestId, String text) {
@@ -140,23 +150,21 @@ public class ConversationService {
   /**
    * Returns excerpt-only headers of unanswered questions to the caller and of answers to the
    * caller's questions, limited to entries created after {@code afterSequence} when it is given.
+   * Cursors outside this server run's range are rejected.
    */
   @Locked.Read("conversationsLock")
   public ConversationSnapshot pollUpdates(UUID token, Long afterSequence) {
     var agentId = agentRegistry.authenticate(token).id();
 
-    if (afterSequence != null && afterSequence < 0) {
-      throw new IllegalArgumentException("afterSequence must not be negative");
-    }
-
-    // A cursor beyond the counter is stale or invented and would silently hide new entries.
-    if (afterSequence != null && afterSequence > sequence) {
+    // A cursor outside this run's range is stale (e.g. from before a restart) or invented and
+    // would silently hide new entries.
+    if (afterSequence != null && (afterSequence < sequenceOrigin || afterSequence > sequence)) {
       throw new IllegalArgumentException(
-          "afterSequence %d is newer than the current sequence %d; poll without afterSequence to resync"
-              .formatted(afterSequence, sequence));
+          "afterSequence %d is not a sequence from this server run; poll without afterSequence to resync"
+              .formatted(afterSequence));
     }
 
-    var after = afterSequence == null ? 0L : afterSequence;
+    var after = afterSequence == null ? sequenceOrigin : afterSequence;
     var now = clock.instant();
 
     var incoming =
@@ -196,6 +204,10 @@ public class ConversationService {
 
     if (!question.to().equals(agentId)) {
       throw new IllegalArgumentException("Only the question recipient may read it");
+    }
+
+    if (answers.containsKey(questionId)) {
+      throw new IllegalArgumentException("Question already answered: %s".formatted(questionId));
     }
 
     return toPendingQuestion(question);

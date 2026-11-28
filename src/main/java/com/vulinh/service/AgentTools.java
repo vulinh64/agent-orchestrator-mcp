@@ -80,7 +80,9 @@ public class AgentTools {
           @McpAnnotations(destructiveHint = false, idempotentHint = true, openWorldHint = false),
       name = "ask_question",
       description =
-          "Ask another registered agent and return immediately with the question id, textLength and expiresAt (the text is not echoed back). Unanswered questions expire after the configured question timeout (default 10 minutes); polling and retries do not extend this deadline. Maximum text length is 32768 characters.")
+          "Ask another registered agent and return immediately with the question id, textLength and expiresAt (the text is not echoed back). Unanswered questions expire after the configured question timeout (default 10 minutes); polling and retries do not extend this deadline. Maximum text length is "
+              + ConversationService.MAX_TEXT_LENGTH
+              + " characters.")
   public SentQuestion askQuestion(
       @McpToolParam(description = TOKEN_DESCRIPTION) UUID token,
       @McpToolParam(description = "The recipient's public agent id from list_agents.") UUID to,
@@ -114,7 +116,9 @@ public class AgentTools {
               openWorldHint = false),
       name = "poll_updates",
       description =
-          "Cheaply check for news. Returns sequence, incoming (unanswered questions addressed to you, with sender name and role) and answered (answers to your questions). Each entry carries the first 512 characters of its text as excerpt; when truncated is true, fetch the full text with get_question or get_answer, otherwise the excerpt is the complete text. Pass the returned sequence as afterSequence next time to receive only newer entries; an empty result means nothing new. A sequence newer than the server's is rejected; then poll without afterSequence. Cancellations and expiries are not reported; omit afterSequence for a full current snapshot. Polling never consumes entries; it only refreshes your activity timestamp. Poll regularly while working.")
+          "Cheaply check for news. Returns sequence, incoming (unanswered questions addressed to you, with sender name and role) and answered (answers to your questions). Each entry carries the first "
+              + ConversationService.EXCERPT_LENGTH
+              + " characters of its text as excerpt; when truncated is true, fetch the full text with get_question or get_answer, otherwise the excerpt is the complete text. Pass the returned sequence as afterSequence next time to receive only newer entries; an empty result means nothing new. A sequence that is not from this server run (for example from before a restart) is rejected; then poll without afterSequence. Cancellations and expiries are not reported; omit afterSequence for a full current snapshot. Polling never consumes entries; it only refreshes your activity timestamp. Poll regularly while working.")
   public ConversationSnapshot pollUpdates(
       @McpToolParam(description = TOKEN_DESCRIPTION) UUID token,
       @McpToolParam(

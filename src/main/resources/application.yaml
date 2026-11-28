@@ -8,8 +8,8 @@ spring.ai.mcp.server:
   protocol: ${MCP_PROTOCOL:STATELESS}
   name: agent-orchestrator-mcp
   version: 1.0.0
-  # Sent to clients during initialization and returned by the get_instructions tool.
-  # Keep the excerpt length in sync with ConversationService.EXCERPT_LENGTH.
+  # Sent to clients during initialization and returned by the get_instructions tool. McpInstructionsRenderer
+  # replaces {questionTimeout}, {answerRetention}, {agentIdleTimeout}, {excerptLength} and {maxTextLength}.
   instructions: |
     Agent coordination server: register, then exchange questions and answers with other agents.
 
@@ -17,12 +17,12 @@ spring.ai.mcp.server:
     2. Use list_agents to find a recipient by role, then ask_question with a fresh requestId per question. Reuse a requestId only to retry with identical arguments.
     3. Poll with poll_updates while working. Pass the sequence from your previous poll as afterSequence to receive only new entries; an empty result means nothing new.
        - incoming: questions addressed to you. answered: answers to your questions.
-       - Each entry carries excerpt, the first 512 characters of its text. If truncated is false, the excerpt is the full text. If it is true, read the full text with get_question or get_answer.
+       - Each entry carries excerpt, the first {excerptLength} characters of its text. If truncated is false, the excerpt is the full text. If it is true, read the full text with get_question or get_answer.
        - If afterSequence is rejected, or after you register again, poll without it once.
     4. Answer each incoming question with answer_question; answers cannot be changed.
     5. Use cancel_question to withdraw a question, and unregister when your work is done.
 
-    Lifetimes: unanswered questions expire ${mcp.eviction.question-timeout} after creation and answers are kept for ${mcp.eviction.answer-retention}. Agents inactive for ${mcp.eviction.agent-idle-timeout} are removed with their conversations and must register again (new id and token); any call with your token keeps you active. Cancellations and expiries are not reported by poll_updates with afterSequence; an "Unknown question" error means the question is gone. Texts accept up to 32768 characters and Markdown.
+    Lifetimes: unanswered questions expire {questionTimeout} after creation and answers are kept for {answerRetention}. Agents inactive for {agentIdleTimeout} are removed with their conversations and must register again (new id and token); any call with your token keeps you active. Cancellations and expiries are not reported by poll_updates with afterSequence; an "Unknown question" error means the question is gone. Texts accept up to {maxTextLength} characters and Markdown.
 mcp:
   banner.format: ${MCP_BANNER_FORMAT:JSON}
   eviction:
