@@ -8,6 +8,7 @@ import dev.toonformat.jtoon.JToon;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.BooleanUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.ai.mcp.server.common.autoconfigure.properties.McpServerProperties;
 import org.springframework.ai.mcp.server.common.autoconfigure.properties.McpServerProperties.ServerProtocol;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -48,9 +49,10 @@ public class McpConnectionBanner {
             : "http";
 
     var baseUrl =
-        "%s://localhost:%d%s"
+        "%s://%s:%d%s"
             .formatted(
                 scheme,
+                host(),
                 webServer.getPort(),
                 Objects.requireNonNull(context.getServletContext()).getContextPath());
 
@@ -83,5 +85,16 @@ public class McpConnectionBanner {
       case JSON -> mapper.writerWithDefaultPrettyPrinter().writeValueAsString(config);
       case TOON -> JToon.encodeJson(mapper.writeValueAsString(config));
     };
+  }
+
+  /** The bound address when it is specific; wildcard or unset addresses fall back to localhost. */
+  public String host() {
+    var address = StringUtils.trimToEmpty(environment.getProperty("server.address"));
+
+    if (address.isEmpty() || Set.of("0.0.0.0", "::", "[::]").contains(address)) {
+      return "localhost";
+    }
+
+    return address.contains(":") && !address.startsWith("[") ? "[%s]".formatted(address) : address;
   }
 }

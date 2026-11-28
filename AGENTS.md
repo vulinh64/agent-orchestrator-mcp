@@ -2,11 +2,11 @@
 
 * `agent-orchestrator-mcp` is a custom Model Context Protocol (MCP) server for AI agents. At a high level, it will let agents register themselves and communicate with one another through the server.
 
-* The server implements in-memory agent registration and question/answer messaging through six Spring AI tools (default: stateless HTTP MCP endpoint `/mcp`): `register`, `list_agents`, `ask_question`, `answer_question`, `poll_question`, and `poll_answer`.
+* The server implements in-memory agent registration and question/answer messaging through eight Spring AI tools (default: stateless HTTP MCP endpoint `/mcp`): `register`, `list_agents`, `ask_question`, `answer_question`, `poll_question`, `poll_answer`, `cancel_question`, and `unregister`.
 
-* Polls return immediately; no long polling or push delivery. Tools use `@McpTool` and are discovered automatically by the Spring AI MCP annotation scanner. Do not register a `MethodToolCallbackProvider` for them.
+* Polls return immediately; no long polling or push delivery. Tools use `@McpTool` and are discovered automatically by the Spring AI MCP annotation scanner. Do not register a `MethodToolCallbackProvider` for them. Every tool parameter carries an `@McpToolParam` description.
 
-* Discovery and polling advertise read-only hints; writes advertise idempotent, non-destructive behavior. All tools operate on this server's in-memory state.
+* Discovery and polling advertise read-only hints (polls only refresh the caller's activity timestamp). `register`, `ask_question`, and `answer_question` advertise idempotent, non-destructive behavior; `cancel_question` and `unregister` advertise idempotent, destructive behavior. All tools operate on this server's in-memory state.
 
 ## Connection configuration
 
@@ -20,25 +20,35 @@
 
 * Public `GET /mcp/config` returns the client configuration, defaulting to JSON. Use `?format=JSON` or `?format=TOON`; unsupported formats return HTTP 400.
 
-* The controller reuses `McpConnectionBanner` endpoint selection and rendering, using the incoming request's base URL rather than the startup localhost URL.
+* The controller reuses `McpConnectionBanner` endpoint selection and rendering, using the incoming request's base URL rather than the startup URL. `server.forward-headers-strategy` defaults to `framework` (`SERVER_FORWARD_HEADERS_STRATEGY`) so `X-Forwarded-*` headers from a reverse proxy are reflected.
+
+* The server binds to `server.address`, default `0.0.0.0` (`SERVER_ADDRESS`), because on-premise deployments are expected to be reachable from other machines. Set `SERVER_ADDRESS=127.0.0.1` for workstation-only use. The Docker image also sets `SERVER_ADDRESS=0.0.0.0` explicitly, and the debug scripts publish the host port on all interfaces. The startup banner uses the bound address when it is specific (IPv6 literals in brackets) and `localhost` for wildcard or unset addresses.
+
+* `McpOriginFilter` rejects requests whose `Origin` header does not match `mcp.security.allowed-origin-patterns` (`MCP_SECURITY_ALLOWED_ORIGIN_PATTERNS`, comma-separated Spring CORS origin patterns) with HTTP 403. The default allows `localhost`, `127.0.0.1`, and `[::1]` on any port over HTTP or HTTPS. Requests without `Origin` (ordinary MCP clients) are allowed; this follows the MCP Streamable HTTP DNS-rebinding guidance.
 
 ## Retention and eviction
 
-* Limits are 256 agents, 8912 questions, and 8912 answers. Creating an entry above its limit fails without changing state. Questions and answers accept up to 32768 Java characters. Question cleanup and agent eviction run every 30 seconds. Their expiration and idle thresholds are configured by `mcp.eviction.question-timeout` (`MCP_EVICTION_QUESTION_TIMEOUT`) and `mcp.eviction.agent-idle-timeout` (`MCP_EVICTION_AGENT_IDLE_TIMEOUT`), e.g. `10m` or `30s`. `McpEvictionProperties` binds `mcp.eviction`; its compact constructor defaults both timeouts to 10 minutes and enabled to true. Set `mcp.eviction.enabled=false` (`MCP_EVICTION_ENABLED=false`) to prevent the `CoordinationEviction` scheduled bean from being created. Disabling cleanup does not disable question expiration checks; expired entries remain retained until manual cleanup or restart.
+* Limits are 256 agents, 8912 questions, 8912 answers, and 1024 retained questions per sender (so one agent cannot exhaust the shared question capacity). Creating an entry above a limit fails without changing state. Questions and answers accept up to 32768 Java characters. Names accept up to 64 characters after normalization (raw input up to 4096); roles up to 1024.
 
-* Agents idle for at least the configured agent idle timeout (default 10 minutes) are evicted together with their registration request IDs, freeing names and capacity.
+* A single `CoordinationEviction` scheduled job calls `ConversationService.evictExpiredEntries()` every `mcp.eviction.interval` (`MCP_EVICTION_INTERVAL`, default `30s`). Thresholds: `mcp.eviction.question-timeout` (`MCP_EVICTION_QUESTION_TIMEOUT`), `mcp.eviction.answer-retention` (`MCP_EVICTION_ANSWER_RETENTION`), and `mcp.eviction.agent-idle-timeout` (`MCP_EVICTION_AGENT_IDLE_TIMEOUT`), e.g. `10m` or `30s`. `McpEvictionProperties` binds `mcp.eviction`; its compact constructor defaults the interval to 30 seconds, the three thresholds to 10 minutes, enabled to true, and rejects non-positive durations. Set `mcp.eviction.enabled=false` (`MCP_EVICTION_ENABLED=false`) to prevent the `CoordinationEviction` scheduled bean from being created. Disabling cleanup does not disable expiration checks; expired entries remain retained until manual cleanup or restart.
 
-* Registration retries and calls with a valid caller UUID to ask, answer, or poll refresh activity (including calls that subsequently fail validation). Listing agents and receiving messages do not refresh activity. Polls keep shared conversation read locks.
+* Time comes from an injected `java.time.Clock` bean (`CoordinationConfiguration`, system UTC). Tests use `MutableClock` instead of mocking `Instant.now()`.
 
-* Agent activity is stored as an Instant on the immutable Agent record and updated using its wither under the agent write lock. Registration request IDs map to UUIDs so retries return the current record.
+* Agents idle for at least the configured agent idle timeout (default 10 minutes) are evicted together with their registration request IDs and tokens, freeing names and capacity. `unregister` removes an agent immediately in the same way.
+
+* Registration retries and calls with a valid caller token to ask, answer, cancel, or poll refresh activity (including calls that subsequently fail validation). Listing agents and receiving messages do not refresh activity. Polls keep shared conversation read locks.
+
+* Agent activity is stored as an Instant on the immutable Agent record and updated using its wither under the agent write lock. `AgentRegistry` keeps a private `Entry` record per agent (agent, token, registration request ID, normalized requested name) plus request-ID and token indexes, so retries return the current registration and token.
 
 * Agent activity updates and eviction use the agent write lock; validation and listing use the agent read lock. Agent responses include lastActivity.
 
-* Unanswered questions expire after the configured question timeout (default 10 minutes) from creation, independently of polling or retries, and are removed only by scheduled cleanup. Expired question IDs produce the same error as unknown IDs, even before cleanup.
+* Questions carry `createdAt` and `expiresAt`; answers carry `createdAt` and `retainedUntil`. Unanswered questions expire at `expiresAt` (question timeout from creation), independently of polling or retries. Answered conversations expire at the answer's `retainedUntil` (answer retention from answering). Expired question IDs produce the same error as unknown IDs, even before cleanup; only scheduled cleanup removes them.
 
-* Their request IDs may be reused for new questions after scheduled removal. Until removal, retries fail as unknown questions and expired entries count toward capacity. Answered questions and answers remain until restart or participant eviction. Agent eviction removes every question where the evicted agent is sender or recipient, together with answers and expiration metadata.
+* Request IDs may be reused for new questions after removal (scheduled cleanup, cancellation, or participant eviction). Until removal, retries fail as unknown questions and expired entries count toward capacity. Agent eviction or unregistration removes every question where the agent is sender or recipient, together with answers and indexes. `ConversationService` indexes questions by (sender, request ID) and counts retained questions per sender; all removals go through one helper that keeps those indexes consistent.
 
-* An evicted agent must register again and receives a new UUID, which cannot access removed conversations belonging to its old UUID. There is no persistence or cancellation. Answered questions no longer appear in `poll_question`, but their answers remain pollable.
+* `cancel_question` lets the sender remove its question and any answer at any time before expiry.
+
+* An evicted or unregistered agent must register again and receives a new UUID and token, which cannot access removed conversations. There is no persistence. Answered questions no longer appear in `poll_question`, but their answers remain pollable until `retainedUntil`. `poll_question` returns `PendingQuestion` records including the sender's name and role.
 
 * Limits count retained entries, including answered questions.
 
@@ -56,13 +66,15 @@
 
 ## Registration and messaging
 
-* Registration takes a caller-generated UUID `requestId`, `preferredName`, and `role`; save the returned UUID `id` and unique name.
+* Registration takes a caller-generated UUID `requestId`, `preferredName`, and `role`, and returns a `Registration` with the public UUID `id`, unique name, role, last activity, and a private UUID `token`. Every other caller-scoped tool takes `token`; recipients are addressed by public `id`. Registration retries compare the normalized requested name and role exactly.
+
+* Collision suffixes (`~2`, `~3`, ...) truncate the base name so suffixed names stay within 64 characters.
 
 * Names and roles are normalized using `TextUtils.normalizeText` in the Agent compact constructor (root-locale lowercase, trimmed and collapsed whitespace).
 
 * Connection transport types use the same normalization; URLs, request IDs, and message bodies retain their content. Names may contain letters, digits, underscores, and hyphens; collisions receive a `~2`, `~3`, etc. suffix.
 
-* Agent and question IDs use `java.util.UUID`; tool callers supply UUID strings as `from`, `to`, and `agentId`. Registration request IDs are globally scoped UUIDs. Question request IDs use `java.util.UUID` and are scoped to the sender.
+* Agent IDs, tokens, and question IDs use `java.util.UUID` (tokens from `UUID.randomUUID()`); tool callers supply UUID strings as `token`, `to`, and `questionId`. Registration request IDs are globally scoped UUIDs. Question request IDs use `java.util.UUID` and are scoped to the sender.
 
 * Reuse the same request ID and identical payload on retries; conflicting reuse fails. Answers are immutable and retryable with identical text.
 
@@ -70,7 +82,7 @@
 
 ## Trust and deployment
 
-* This is a trusted-agent coordination server with no authentication. Supplied agent UUIDs are checked against the question sender/recipient, but are not proof of identity.
+* This is a trusted-agent coordination server without user authentication, intended for on-premise or otherwise trusted networks. Agents prove their identity with the private token returned by `register`; public IDs shown by `list_agents` cannot be used to act as another agent. Anyone who can reach the server can still register, so restrict access with network controls (firewall, private network) or `SERVER_ADDRESS=127.0.0.1` when remote access is not needed.
 
 * Disconnected agents remain registered until idle eviction; registration is not a liveness indicator. Use a single server instance for shared state.
 
@@ -80,11 +92,11 @@
 
 * Maven project: `com.vulinh:agent-orchestrator-mcp:1.0.0`.
 
-* Spring Boot 4.1.2 with Spring MVC.
+* Spring Boot 4.1.3 with Spring MVC.
 
 * Spring Boot Actuator for HTTP health checks; only `health` is exposed over HTTP.
 
-* Spring AI 2.0.1 with `spring-ai-starter-mcp-server-webmvc`.
+* Spring AI 2.0.3 with `spring-ai-starter-mcp-server-webmvc`. Spring AI is not managed by the Spring Boot parent; it is imported through `spring-ai-bom`. Keep its version on the release line built against the current Boot version.
 
 * Lombok configured as an annotation processor.
 
@@ -96,11 +108,15 @@
 
 * `src/main/java/com/vulinh/data/`: agent, question, and answer DTO records.
 
-* `src/main/java/com/vulinh/config/`: Spring MCP tool configuration.
+* `src/main/java/com/vulinh/data/`: also `Registration` (with token) and `PendingQuestion` (with sender name and role).
 
-* `src/main/java/com/vulinh/service/`: MCP bridge, agent registry, conversation service, and shared internal validation.
+* `src/main/java/com/vulinh/config/`: configuration properties (banner, eviction, security), the `Clock` bean, the startup banner, and `McpOriginFilter`.
 
-* `src/main/resources/application.yaml`: application name and HTTP port.
+* `src/main/java/com/vulinh/controller/`: the `/mcp/config` endpoint.
+
+* `src/main/java/com/vulinh/service/`: MCP bridge, agent registry, conversation service, scheduled eviction, and shared internal validation.
+
+* `src/main/resources/application.yaml`: application name, bind address, HTTP port, forwarded headers, MCP, banner, and eviction settings.
 
 * `Dockerfile`: application build and minimal Java runtime image.
 
@@ -136,7 +152,7 @@
   sh mvnw spring-boot:run
   ```
 
-* The application listens on port `9999` by default. `SERVER_PORT` overrides the port for local runs. No Spring profiles are needed; do not add profile selection to the Dockerfile or debug scripts.
+* The application listens on port `9999` on all interfaces by default. `SERVER_PORT` overrides the port for local runs; `SERVER_ADDRESS=127.0.0.1` restricts it to the local machine. No Spring profiles are needed; do not add profile selection to the Dockerfile or debug scripts.
 
 * Health checks are available at `http://localhost:9999/actuator/health` (adjust the port when overriding it). A healthy application returns HTTP 200 with `{"status":"UP"}`.
 
@@ -190,7 +206,9 @@
 
 * This project does not need custom `spring-base-parent` or `spring-base-commons` downloads or manual Maven installation steps. Its Spring Boot parent resolves through Maven normally.
 
-* Do not restore the external Java health check source or its `jdk.compiler` requirement. Actuator provides `/actuator/health`; the Dockerfile currently does not define a container `HEALTHCHECK` instruction.
+* Do not restore the external Java health check source or its `jdk.compiler` requirement. Actuator provides `/actuator/health`; the Dockerfile `HEALTHCHECK` calls it with busybox `wget` on `127.0.0.1:${SERVER_PORT:-9999}`.
+
+* The final image sets `SERVER_ADDRESS=0.0.0.0` explicitly (matching the application default) so containers always listen on all interfaces. `jlink` uses `--compress zip-6` (numeric levels are deprecated).
 
 * Keep Windows scripts as CRLF and shell scripts as LF, as specified by `.gitattributes`.
 

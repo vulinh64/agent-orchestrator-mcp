@@ -7,6 +7,12 @@ import org.apache.commons.lang3.StringUtils;
 @NoArgsConstructor(access = AccessLevel.PRIVATE)
 final class CoordinationValidation {
 
+  public static void requireUuid(Object value, String field) {
+    if (value == null) {
+      throw new IllegalArgumentException("%s must be a UUID".formatted(field));
+    }
+  }
+
   public static void validate(String value, String field, int maximum) {
     if (StringUtils.isBlank(value) || StringUtils.length(value) > maximum) {
       throw new IllegalArgumentException(

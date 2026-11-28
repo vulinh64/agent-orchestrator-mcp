@@ -11,6 +11,7 @@ import com.vulinh.config.McpConnectionBanner;
 import dev.toonformat.jtoon.JToon;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.ai.mcp.server.common.autoconfigure.properties.McpServerProperties;
 import org.springframework.ai.mcp.server.common.autoconfigure.properties.McpServerProperties.ServerProtocol;
@@ -123,5 +124,27 @@ class McpConnectionBannerTest {
     var decodedToon =
         mapper.readTree(JToon.decodeToJson(banner.render(name, protocol, url, Format.TOON)));
     assertEquals(json, decodedToon);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "'',localhost",
+    "0.0.0.0,localhost",
+    "::,localhost",
+    "127.0.0.1,127.0.0.1",
+    "::1,[::1]",
+    "[::1],[::1]",
+    "example.internal,example.internal"
+  })
+  void bannerHostUsesSpecificBoundAddresses(String address, String expected) {
+    var environment = new MockEnvironment().withProperty("server.address", address);
+    var banner =
+        new McpConnectionBanner(
+            new McpServerProperties(),
+            McpBannerProperties.builder().build(),
+            environment,
+            JsonMapper.builder().build());
+
+    assertEquals(expected, banner.host());
   }
 }

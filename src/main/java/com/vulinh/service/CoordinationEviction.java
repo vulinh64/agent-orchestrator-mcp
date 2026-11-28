@@ -17,13 +17,8 @@ public class CoordinationEviction {
 
   private final ConversationService conversationService;
 
-  @Scheduled(fixedDelayString = "30s")
+  @Scheduled(fixedDelayString = "${mcp.eviction.interval:30s}")
   public void evictExpiredEntries() {
-    conversationService.evictIdleAgents();
-  }
-
-  @Scheduled(fixedDelayString = "30s")
-  public void evictExpiredQuestions() {
-    conversationService.invalidateUnansweredQuestions();
+    conversationService.evictExpiredEntries();
   }
 }

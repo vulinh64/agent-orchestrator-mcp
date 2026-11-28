@@ -15,98 +15,129 @@ import tools.jackson.databind.json.JsonMapper;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class McpServerTest {
 
+  private static final Set<String> TOOLS =
+      Set.of(
+          "register",
+          "list_agents",
+          "ask_question",
+          "answer_question",
+          "poll_question",
+          "poll_answer",
+          "cancel_question",
+          "unregister");
+
+  private static final String TOOLS_LIST =
+      """
+      {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
+      """;
+
   @LocalServerPort private int port;
   @Autowired private JsonMapper mapper;
 
   @Test
-  void exposesToolsAndReportsToolErrorsOverHttp() throws Exception {
+  void advertisesToolsWithAnnotationsAndParameterDescriptions() throws Exception {
     try (var client = HttpClient.newHttpClient()) {
-      String tools =
-          post(
-              client,
-              """
-					{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
-					""");
-      for (String name :
-          new String[] {
-            "register",
-            "list_agents",
-            "ask_question",
-            "answer_question",
-            "poll_question",
-            "poll_answer"
-          }) {
-        assertTrue(tools.contains("\"name\":\"" + name + "\""), tools);
+      var tools = mapper.readTree(post(client, TOOLS_LIST).body()).path("result").path("tools");
+
+      assertEquals(TOOLS.size(), tools.size());
+
+      for (var tool : tools) {
+        var name = tool.path("name").stringValue();
+        var annotations = tool.path("annotations");
+
+        assertTrue(TOOLS.contains(name), name);
+        assertEquals(
+            Set.of("list_agents", "poll_question", "poll_answer").contains(name),
+            annotations.path("readOnlyHint").booleanValue(),
+            name);
+        assertEquals(
+            Set.of("cancel_question", "unregister").contains(name),
+            annotations.path("destructiveHint").booleanValue(),
+            name);
+        assertTrue(annotations.path("idempotentHint").booleanValue(), name);
+        assertFalse(annotations.path("openWorldHint").booleanValue(), name);
+
+        var properties = tool.path("inputSchema").path("properties");
+
+        assertEquals(name.equals("list_agents"), properties.isEmpty(), tool.toString());
+
+        for (var property : properties) {
+          assertFalse(property.path("description").stringValue("").isBlank(), tool.toString());
+        }
       }
-      var listedTools = mapper.readTree(tools).path("result").path("tools");
-      assertEquals(6, listedTools.size());
-      for (var tool : listedTools) {
-        String name = tool.path("name").stringValue();
-        boolean readOnly = Set.of("list_agents", "poll_question", "poll_answer").contains(name);
-        assertEquals(readOnly, tool.path("annotations").path("readOnlyHint").booleanValue());
-        assertTrue(tool.path("annotations").path("idempotentHint").booleanValue());
-        assertFalse(tool.path("annotations").path("destructiveHint").booleanValue());
-        assertFalse(tool.path("annotations").path("openWorldHint").booleanValue());
-      }
-      String registered =
-          post(
+    }
+  }
+
+  @Test
+  void exchangesMessagesWithTokensAndReportsToolErrorsOverHttp() throws Exception {
+    try (var client = HttpClient.newHttpClient()) {
+      var registration =
+          call(
               client,
-              """
-					{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"register","arguments":{"requestId":"5b609ac7-12a0-4e95-9f0e-f0f1b2d61671","preferredName":"backend","role":"API"}}}
-					""");
-      assertFalse(registered.contains("\"isError\":true"), registered);
-      assertTrue(registered.contains("backend"), registered);
-      var matcher =
-          Pattern.compile("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}").matcher(registered);
-      assertTrue(matcher.find(), registered);
-      UUID agentId = UUID.fromString(matcher.group());
-      String question =
-          post(
+              "register",
+              Map.of(
+                  "requestId",
+                  "5b609ac7-12a0-4e95-9f0e-f0f1b2d61671",
+                  "preferredName",
+                  "backend",
+                  "role",
+                  "API"));
+      var agentId = registration.path("id").stringValue();
+      var token = registration.path("token").stringValue();
+
+      assertEquals("backend", registration.path("name").stringValue());
+      assertNotEquals(agentId, token);
+
+      var listed = call(client, "list_agents", Map.of());
+
+      assertFalse(listed.toString().contains(token), listed.toString());
+
+      var question =
+          call(
               client,
-              """
-          {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ask_question","arguments":{"from":"%s","to":"%s","requestId":"7c20b51b-06b1-4c3e-a3f8-3bd2b758365e","text":"API contract?"}}}
-          """
-                  .formatted(agentId, agentId));
-      assertFalse(question.contains("\"isError\":true"), question);
-      assertTrue(question.contains("API contract?"), question);
-      String questionId =
-          mapper
-              .readTree(
-                  mapper
-                      .readTree(question)
-                      .path("result")
-                      .path("content")
-                      .get(0)
-                      .path("text")
-                      .stringValue())
-              .path("id")
-              .stringValue();
-      var answerArgs = Map.of("agentId", agentId.toString(), "questionId", questionId);
-      var pending = call(client, "poll_answer", answerArgs);
-      assertEquals("[]", pending.path("content").get(0).path("text").stringValue());
+              "ask_question",
+              Map.of(
+                  "token",
+                  token,
+                  "to",
+                  agentId,
+                  "requestId",
+                  "7c20b51b-06b1-4c3e-a3f8-3bd2b758365e",
+                  "text",
+                  "API contract?"));
+      var questionId = question.path("id").stringValue();
+
+      assertEquals("API contract?", question.path("text").stringValue());
+
+      var inbox = call(client, "poll_question", Map.of("token", token));
+
+      assertEquals("backend", inbox.get(0).path("fromName").stringValue());
+
+      var answerArgs = Map.of("token", token, "questionId", questionId);
+
+      assertEquals(0, call(client, "poll_answer", answerArgs).size());
+
       var answered =
           call(
               client,
               "answer_question",
-              Map.of(
-                  "agentId",
-                  agentId.toString(),
-                  "questionId",
-                  questionId,
-                  "text",
-                  "An array of users"));
+              Map.of("token", token, "questionId", questionId, "text", "An array of users"));
+
+      assertEquals("An array of users", answered.path("text").stringValue());
+      assertEquals(
+          "An array of users",
+          call(client, "poll_answer", answerArgs).get(0).path("text").stringValue());
+
+      var impersonation = toolCall(client, "poll_question", Map.of("token", agentId));
+
       assertTrue(
-          answered.path("content").get(0).path("text").stringValue().contains("An array of users"));
-      var received = call(client, "poll_answer", answerArgs);
-      assertTrue(
-          received.path("content").get(0).path("text").stringValue().contains("An array of users"));
-      String error =
-          post(
-              client,
-              """
-					{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"poll_question","arguments":{"agentId":"00000000-0000-0000-0000-000000000000"}}}
-					""");
-      assertTrue(error.contains("\"isError\":true"), error);
+          impersonation.path("result").path("isError").booleanValue(), impersonation.toString());
+
+      assertEquals(
+          questionId, call(client, "cancel_question", answerArgs).path("id").stringValue());
+      assertEquals(
+          agentId, call(client, "unregister", Map.of("token", token)).path("id").stringValue());
+      assertEquals(0, call(client, "list_agents", Map.of()).size());
     }
   }
 
@@ -114,52 +145,82 @@ class McpServerTest {
   void rejectsMalformedRegistrationRequestIdOverHttp() throws Exception {
     try (var client = HttpClient.newHttpClient()) {
       var response =
-          mapper.readTree(
-              post(
-                  client,
-                  """
-          {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"register","arguments":{"requestId":"not-a-uuid","preferredName":"invalid","role":"test"}}}
-          """));
+          toolCall(
+              client,
+              "register",
+              Map.of("requestId", "not-a-uuid", "preferredName", "invalid", "role", "test"));
+
       assertTrue(
           response.has("error") || response.path("result").path("isError").booleanValue(),
           response.toString());
     }
   }
 
-  private JsonNode call(HttpClient client, String name, Map<String, String> arguments)
-      throws Exception {
-    var response =
-        mapper.readTree(
-            post(
-                client,
-                mapper.writeValueAsString(
-                    Map.of(
-                        "jsonrpc",
-                        "2.0",
-                        "id",
-                        UUID.randomUUID().toString(),
-                        "method",
-                        "tools/call",
-                        "params",
-                        Map.of("name", name, "arguments", arguments)))));
-    assertFalse(response.has("error"), response.toString());
-    var result = response.path("result");
-    assertFalse(result.path("isError").booleanValue(), response.toString());
-    return result;
+  @Test
+  void rejectsBrowserRequestsFromUntrustedOrigins() throws Exception {
+    try (var client = HttpClient.newHttpClient()) {
+      assertEquals(403, post(client, TOOLS_LIST, "https://evil.example").statusCode());
+      assertEquals(403, post(client, TOOLS_LIST, "null").statusCode());
+      assertEquals(200, post(client, TOOLS_LIST, "http://localhost:3000").statusCode());
+      assertEquals(200, post(client, TOOLS_LIST, "http://127.0.0.1").statusCode());
+      assertEquals(200, post(client, TOOLS_LIST, "http://[::1]:8080").statusCode());
+    }
   }
 
-  private String post(HttpClient client, String body) throws Exception {
+  // Calls a tool, asserts success and returns its structured JSON result.
+  private JsonNode call(HttpClient client, String name, Map<String, String> arguments)
+      throws Exception {
+    var response = toolCall(client, name, arguments);
+
+    assertFalse(response.has("error"), response.toString());
+
+    var result = response.path("result");
+
+    assertFalse(result.path("isError").booleanValue(), response.toString());
+
+    return mapper.readTree(result.path("content").get(0).path("text").stringValue());
+  }
+
+  private JsonNode toolCall(HttpClient client, String name, Map<String, String> arguments)
+      throws Exception {
+    var body =
+        mapper.writeValueAsString(
+            Map.of(
+                "jsonrpc",
+                "2.0",
+                "id",
+                UUID.randomUUID().toString(),
+                "method",
+                "tools/call",
+                "params",
+                Map.of("name", name, "arguments", arguments)));
+    var response = post(client, body);
+
+    assertEquals(200, response.statusCode(), response.body());
+
+    return mapper.readTree(response.body());
+  }
+
+  private HttpResponse<String> post(HttpClient client, String body) throws Exception {
+    return post(client, body, null);
+  }
+
+  private HttpResponse<String> post(HttpClient client, String body, String origin)
+      throws Exception {
     // MCP defines this header; it is not in the IDE's general HTTP header registry.
     //noinspection UastIncorrectHttpHeaderInspection
     var request =
         HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/mcp"))
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", "2025-03-26")
-            .POST(HttpRequest.BodyPublishers.ofString(body))
-            .build();
-    var response = client.send(request, HttpResponse.BodyHandlers.ofString());
-    assertEquals(200, response.statusCode(), response.body());
-    return response.body();
+            .header("MCP-Protocol-Version", "2025-03-26");
+
+    if (origin != null) {
+      request.header("Origin", origin);
+    }
+
+    return client.send(
+        request.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+        HttpResponse.BodyHandlers.ofString());
   }
 }

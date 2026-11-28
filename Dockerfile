@@ -32,7 +32,7 @@ RUN jdeps \
 RUN jlink \
     --add-modules "$(cat deps.info),jdk.crypto.ec" \
     --strip-java-debug-attributes \
-    --compress 2 \
+    --compress zip-6 \
     --no-header-files \
     --no-man-pages \
     --output /jre-minimalist
@@ -41,6 +41,8 @@ FROM alpine:3.23.3 AS final
 
 ENV JAVA_HOME=/opt/java/jre-minimalist
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
+# Containers must listen on all interfaces; keep this explicit even though it matches the default.
+ENV SERVER_ADDRESS=0.0.0.0
 
 RUN addgroup -S springgroup \
     && adduser -S springuser -G springgroup
@@ -51,6 +53,9 @@ COPY --from=build /jre-minimalist "${JAVA_HOME}"
 COPY --from=build /usr/src/project/target/app.jar ./app.jar
 
 USER springuser
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD wget -q -O /dev/null "http://127.0.0.1:${SERVER_PORT:-9999}/actuator/health" || exit 1
 
 ENTRYPOINT ["/bin/sh", "-c", "exec java \
     -XX:+UseCompactObjectHeaders \

@@ -1,12 +1,18 @@
 spring.application.name: agent-orchestrator-mcp
-server.port: ${SERVER_PORT:9999}
+server:
+  address: ${SERVER_ADDRESS:0.0.0.0}
+  port: ${SERVER_PORT:9999}
+  forward-headers-strategy: ${SERVER_FORWARD_HEADERS_STRATEGY:framework}
 management.endpoints.web.exposure.include: health
 spring.ai.mcp.server:
   protocol: ${MCP_PROTOCOL:STATELESS}
   name: agent-orchestrator-mcp
   version: 1.0.0
-mcp.banner.format: ${MCP_BANNER_FORMAT:JSON}
-mcp.eviction:
-  enabled: ${MCP_EVICTION_ENABLED:true}
-  question-timeout: ${MCP_EVICTION_QUESTION_TIMEOUT:10m}
-  agent-idle-timeout: ${MCP_EVICTION_AGENT_IDLE_TIMEOUT:10m}
+mcp:
+  banner.format: ${MCP_BANNER_FORMAT:JSON}
+  eviction:
+    enabled: ${MCP_EVICTION_ENABLED:true}
+    interval: ${MCP_EVICTION_INTERVAL:30s}
+    question-timeout: ${MCP_EVICTION_QUESTION_TIMEOUT:10m}
+    answer-retention: ${MCP_EVICTION_ANSWER_RETENTION:10m}
+    agent-idle-timeout: ${MCP_EVICTION_AGENT_IDLE_TIMEOUT:10m}

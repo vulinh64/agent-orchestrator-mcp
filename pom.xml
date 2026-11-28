@@ -5,7 +5,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.2</version>
+        <version>4.1.3</version>
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
 
@@ -15,8 +15,10 @@
     <properties>
         <java.version>25</java.version>
 
-        <!-- https://mvnrepository.com/artifact/org.springframework.ai/spring-ai-bom/versions -->
-        <spring-ai.version>2.0.2</spring-ai.version>
+        <!-- Not managed by the Spring Boot parent; keep aligned with the Boot version it is built against
+             (Spring AI 2.0.3 targets Boot 4.1.3, 2.1.x targets Boot 4.2.x).
+             https://mvnrepository.com/artifact/org.springframework.ai/spring-ai-bom/versions -->
+        <spring-ai.version>2.0.3</spring-ai.version>
 
         <!-- https://mvnrepository.com/artifact/dev.toonformat/jtoon/versions -->
         <jtoon.version>3.0.0</jtoon.version>

@@ -24,29 +24,30 @@ class CoordinationEvictionConfigurationTest {
 
   @Test
   void enablesCleanupByDefaultWithThirtySecondDelay() {
-    assertDelay(Duration.ofSeconds(30), Duration.ofSeconds(30));
+    assertDelay(Duration.ofSeconds(30));
   }
 
   @Test
   void configuredTimeoutsDoNotChangeSchedulingDelay() {
     assertDelay(
         Duration.ofSeconds(30),
-        Duration.ofSeconds(30),
         "mcp.eviction.question-timeout=45s",
+        "mcp.eviction.answer-retention=1m",
         "mcp.eviction.agent-idle-timeout=2m",
         "mcp.eviction.enabled=true");
   }
 
   @Test
-  void cleanupSchedulesDelegateIndependently() {
+  void configuredIntervalControlsSchedulingDelay() {
+    assertDelay(Duration.ofSeconds(5), "mcp.eviction.interval=5s");
+  }
+
+  @Test
+  void cleanupDelegatesToCombinedEviction() {
     var service = mock(ConversationService.class);
     var eviction = new CoordinationEviction(service);
-    eviction.evictExpiredQuestions();
-    verify(service).invalidateUnansweredQuestions();
-    verifyNoMoreInteractions(service);
-    clearInvocations(service);
     eviction.evictExpiredEntries();
-    verify(service).evictIdleAgents();
+    verify(service).evictExpiredEntries();
     verifyNoMoreInteractions(service);
   }
 
@@ -61,19 +62,16 @@ class CoordinationEvictionConfigurationTest {
             });
   }
 
-  private void assertDelay(Duration questionDelay, Duration agentDelay, String... properties) {
+  private void assertDelay(Duration delay, String... properties) {
     contextRunner
         .withPropertyValues(properties)
         .run(
             context -> {
               assertThat(context).hasNotFailed().hasSingleBean(CoordinationEviction.class);
               var tasks = context.getBean(ScheduledTaskHolder.class).getScheduledTasks();
-              assertThat(tasks).hasSize(2);
-              assertThat(
-                      tasks.stream()
-                          .map(task -> ((FixedDelayTask) task.getTask()).getIntervalDuration())
-                          .toList())
-                  .containsExactlyInAnyOrder(questionDelay, agentDelay);
+              assertThat(tasks).hasSize(1);
+              assertThat(((FixedDelayTask) tasks.iterator().next().getTask()).getIntervalDuration())
+                  .isEqualTo(delay);
             });
   }
 

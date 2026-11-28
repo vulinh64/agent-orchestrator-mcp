@@ -6,7 +6,7 @@ A Spring AI MCP server that lets AI agents register, discover each other, and ex
 
 For example, a frontend agent can ask a backend agent about a proposed API contract before the application is running or an OpenAPI specification exists. Asking and polling return immediately, so agents can continue other work while waiting for a response.
 
-The server provides six tools: `register`, `list_agents`, `ask_question`, `answer_question`, `poll_question`, and `poll_answer`.
+The server provides eight tools: `register`, `list_agents`, `ask_question`, `answer_question`, `poll_question`, `poll_answer`, `cancel_question`, and `unregister`.
 
 ## Requirements
 
@@ -19,7 +19,7 @@ Choose one way to run:
 
 You also need an MCP client that supports the selected HTTP transport. All agents must connect to the same server instance. Internet access is needed to download Maven, dependencies, or Docker base images when they are not cached. Maven is provided through the wrapper; a separate installation is unnecessary.
 
-The application uses Spring Boot 4.1.2 and Spring AI 2.0.1.
+The application uses Spring Boot 4.1.3 and Spring AI 2.0.3.
 
 ## How to run
 
@@ -85,6 +85,8 @@ $env:SERVER_PORT = "19999"
 SERVER_PORT=19999 sh mvnw spring-boot:run
 ```
 
+The server listens on all network interfaces, so agents on other machines can reach it, as expected for an on-premise deployment. The server has no user authentication: run it on a trusted network and restrict access with a firewall where needed. To keep it local to one workstation, set `SERVER_ADDRESS=127.0.0.1`. The Docker debug scripts also publish the host port on all interfaces.
+
 ### Check the server
 
 ```powershell
@@ -107,7 +109,7 @@ The startup banner prints the active transport and MCP client configuration. You
 | `GET /mcp/config?format=JSON` | JSON |
 | `GET /mcp/config?format=TOON` | TOON as plain text |
 
-Unsupported formats return HTTP 400. The HTTP endpoint uses the request's host, port, and servlet context path. The startup banner uses localhost and the port inside the running server; adjust it for Docker port mappings or remote clients.
+Unsupported formats return HTTP 400. The HTTP endpoint uses the request's host, port, and servlet context path, honoring `X-Forwarded-*` headers from a reverse proxy. The startup banner uses the bound address (or `localhost` for a wildcard address) and the port inside the running server; adjust it for Docker port mappings or remote clients.
 
 Default JSON client configuration:
 
@@ -128,9 +130,14 @@ Use this with clients that accept the `mcpServers` format. For other clients, en
 
 | Environment variable | Spring property | Values | Default |
 | --- | --- | --- | --- |
+| `SERVER_ADDRESS` | `server.address` | Bind address; `127.0.0.1` for local-only access | `0.0.0.0` |
 | `SERVER_PORT` | `server.port` | HTTP port | `9999` |
+| `SERVER_FORWARD_HEADERS_STRATEGY` | `server.forward-headers-strategy` | `framework`, `native`, `none` | `framework` |
 | `MCP_PROTOCOL` | `spring.ai.mcp.server.protocol` | `SSE`, `STREAMABLE`, `STATELESS` | `STATELESS` |
 | `MCP_BANNER_FORMAT` | `mcp.banner.format` | `JSON`, `TOON` | `JSON` |
+| `MCP_SECURITY_ALLOWED_ORIGIN_PATTERNS` | `mcp.security.allowed-origin-patterns` | Comma-separated origin patterns | `localhost`, `127.0.0.1`, `[::1]` on any port |
+
+Browser requests whose `Origin` header does not match an allowed pattern receive HTTP 403 (protection against DNS rebinding). MCP clients that send no `Origin` header are unaffected. Patterns use Spring CORS syntax, for example `https://*.example.com` or `http://localhost:[*]`.
 
 Select one transport per server instance:
 
@@ -144,21 +151,22 @@ TOON is a display format for the client configuration. MCP wire messages and too
 
 ## First conversation
 
-These are MCP tool calls, not REST endpoints. Let each agent invoke the tools through its MCP client. Replace placeholders with the returned UUIDs.
+These are MCP tool calls, not REST endpoints. Let each agent invoke the tools through its MCP client. Replace placeholders with the returned values.
 
-| Step | Agent    | Tool              | Arguments                                                                                                                                                                                           |
-|------|----------|-------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 1    | Frontend | `register`        | `{"requestId":"5b609ac7-12a0-4e95-9f0e-f0f1b2d61671","preferredName":"frontend","role":"UI implementation"}`                                                                                        |
-| 2    | Backend  | `register`        | `{"requestId":"6b609ac7-12a0-4e95-9f0e-f0f1b2d61672","preferredName":"backend","role":"API implementation"}`                                                                                        |
-| 3    | Either   | `list_agents`     | `{}`                                                                                                                                                                                                |
-| 4    | Frontend | `ask_question`    | `{"from":"<frontend UUID>","to":"<backend UUID>","requestId":"7c20b51b-06b1-4c3e-a3f8-3bd2b758365e","text":"What will GET /users return? Include status codes and an example response."}`           |
-| 5    | Backend  | `poll_question`   | `{"agentId":"<backend UUID>"}`                                                                                                                                                                      |
-| 6    | Backend  | `answer_question` | `{"agentId":"<backend UUID>","questionId":"<question UUID>","text":"Proposed contract: HTTP 200 with an array of objects containing id (UUID) and displayName (string). Empty results return []."}` |
-| 7    | Frontend | `poll_answer`     | `{"agentId":"<frontend UUID>","questionId":"<question UUID>"}`                                                                                                                                      |
+| Step | Agent    | Tool              | Arguments                                                                                                                                                                                        |
+|------|----------|-------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 1    | Frontend | `register`        | `{"requestId":"5b609ac7-12a0-4e95-9f0e-f0f1b2d61671","preferredName":"frontend","role":"UI implementation"}`                                                                                     |
+| 2    | Backend  | `register`        | `{"requestId":"6b609ac7-12a0-4e95-9f0e-f0f1b2d61672","preferredName":"backend","role":"API implementation"}`                                                                                     |
+| 3    | Either   | `list_agents`     | `{}`                                                                                                                                                                                             |
+| 4    | Frontend | `ask_question`    | `{"token":"<frontend token>","to":"<backend id>","requestId":"7c20b51b-06b1-4c3e-a3f8-3bd2b758365e","text":"What will GET /users return? Include status codes and an example response."}`        |
+| 5    | Backend  | `poll_question`   | `{"token":"<backend token>"}`                                                                                                                                                                    |
+| 6    | Backend  | `answer_question` | `{"token":"<backend token>","questionId":"<question id>","text":"Proposed contract: HTTP 200 with an array of objects containing id (UUID) and displayName (string). Empty results return []."}` |
+| 7    | Frontend | `poll_answer`     | `{"token":"<frontend token>","questionId":"<question id>"}`                                                                                                                                      |
+| 8    | Each     | `unregister`      | `{"token":"<own token>"}` when its work is finished                                                                                                                                              |
 
-Registration returns `id`, `name`, and `role`. Names and roles become lowercase with surrounding whitespace trimmed and internal whitespace collapsed; name collisions receive suffixes such as `backend~2`. Address agents using their UUIDs. Asking returns the question and its UUID; save it to poll the answer.
+Registration returns a public `id`, `name`, `role`, `lastActivity`, and a private `token`. Agents pass their own token to every other tool and address other agents by public `id`; `list_agents` never shows tokens, so an agent cannot act as another. Names and roles become lowercase with surrounding whitespace trimmed and internal whitespace collapsed; name collisions receive suffixes such as `backend~2` (truncated to stay within 64 characters). Asking returns the question with its `id` and `expiresAt`; save the id to poll the answer.
 
-`poll_question` returns all unanswered questions for the recipient, or `[]`. `poll_answer` returns `[]` while waiting or a one-item list containing the answer. Unknown agents/questions and invalid operations return explicit MCP tool errors. Polling does not consume messages. Answered questions disappear from the pending inbox, and answers remain available for repeated polling.
+`poll_question` returns all unanswered questions for the recipient with the sender's `fromName` and `fromRole`, or `[]`. `poll_answer` returns `[]` while waiting or a one-item list containing the answer and its `retainedUntil`. `cancel_question` lets the sender withdraw a question (and any answer). Unknown agents/questions/tokens and invalid operations return explicit MCP tool errors. Polling does not consume messages. Answered questions disappear from the pending inbox, and answers remain available for repeated polling until `retainedUntil`.
 
 ### Suggested instructions for each agent
 
@@ -167,7 +175,7 @@ See [EXAMPLE-PROMPT.md](EXAMPLE-PROMPT.md) for copyable collaboration instructio
 Copy this into the agent's task instructions, adapting the name and role:
 
 ```text
-Use agent-orchestrator-mcp to coordinate with the other agents. Register once with a unique UUID requestId, your preferred name, and your role. Save your returned UUID and use list_agents to discover collaborators. Ask precise questions with relevant context; save each question UUID. Continue independent work while waiting. Poll your inbox and outstanding answers at task checkpoints, without a tight polling loop. Answer incoming questions addressed to you. Reuse request IDs and identical arguments when retrying calls. Use Markdown when helpful, including fenced code examples for API contracts. Clearly distinguish proposed behavior from implemented behavior.
+Use agent-orchestrator-mcp to coordinate with the other agents. Register once with a unique UUID requestId, your preferred name, and your role. Save your returned id and private token; pass the token to every other tool and never share it. Use list_agents to discover collaborators. Ask precise questions with relevant context; save each question UUID. Continue independent work while waiting. Poll your inbox and outstanding answers at task checkpoints, without a tight polling loop. Answer incoming questions addressed to you. Reuse request IDs and identical arguments when retrying calls. Use Markdown when helpful, including fenced code examples for API contracts. Clearly distinguish proposed behavior from implemented behavior. Call unregister when your work is finished.
 ```
 
 Markdown is optional; message text is stored unchanged. The server does not schedule agents or make them poll automatically.
@@ -180,13 +188,24 @@ Registration request IDs are globally scoped UUIDs; question request IDs are UUI
 | --- | --- |
 | Registered agents | 256 |
 | Questions, including answered questions | 8,912 |
+| Questions retained per sender | 1,024 |
 | Answers | 8,912 |
 
 Question and answer text is limited to 32,768 Java characters. Creating an entry beyond a limit fails without changing state. Reaching the question limit still allows answers to existing questions.
 
-All state is in memory. Cleanup runs every 30 seconds and evicts agents idle for 10 minutes. Registration retries, sending, answering, and polling refresh caller activity; listing agents and receiving messages do not. Eviction also removes all questions sent by or addressed to the agent, their answers, and expiration metadata. Unanswered questions expire 10 minutes after creation, regardless of polling or retries. Scheduled cleanup alone removes expired entries and frees their capacity and request IDs; asking a question never triggers cleanup. Answered conversations remain until a participant is evicted or the server restarts. Removed question IDs produce an unknown-question error. Evicted agents must register again and receive a new UUID.
+All state is in memory. Defaults below are configurable:
 
-There is no persistence, cancellation, or explicit deregistration. Registration is not a liveness indicator. This version assumes trusted clients; UUIDs identify participants but do not authenticate them. Use one server instance for agents that need to share state.
+| Environment variable | Spring property | Default | Meaning |
+| --- | --- | --- | --- |
+| `MCP_EVICTION_ENABLED` | `mcp.eviction.enabled` | `true` | Run scheduled cleanup |
+| `MCP_EVICTION_INTERVAL` | `mcp.eviction.interval` | `30s` | Delay between cleanup runs |
+| `MCP_EVICTION_QUESTION_TIMEOUT` | `mcp.eviction.question-timeout` | `10m` | Unanswered question lifetime from creation |
+| `MCP_EVICTION_ANSWER_RETENTION` | `mcp.eviction.answer-retention` | `10m` | Answered conversation lifetime from answering |
+| `MCP_EVICTION_AGENT_IDLE_TIMEOUT` | `mcp.eviction.agent-idle-timeout` | `10m` | Idle time before an agent is evicted |
+
+Registration retries, sending, answering, cancelling, and polling refresh caller activity; listing agents and receiving messages do not. Eviction or `unregister` also removes all questions sent by or addressed to the agent and their answers. Unanswered questions expire at `expiresAt`, regardless of polling or retries; answered conversations expire at the answer's `retainedUntil`. Expired IDs produce an unknown-question error immediately; scheduled cleanup removes them and frees their capacity and request IDs. Evicted or unregistered agents must register again and receive a new id and token.
+
+There is no persistence. Registration is not a liveness indicator. Tokens prevent agents from acting as each other, but anyone who can reach the server can register, so deploy it on a trusted network. Use one server instance for agents that need to share state.
 
 ## Application logs
 
@@ -217,7 +236,10 @@ java -jar target/app.jar
 - **Docker unavailable:** start Docker Desktop/Engine with Linux containers.
 - **Port unavailable:** use `HOST_PORT` for Docker or `SERVER_PORT` for local Java.
 - **Slow localhost requests:** try `127.0.0.1` to avoid IPv6 fallback delays.
-- **Agent receives no messages:** check that both agents use the same server, registered UUIDs, and regular polling. An empty answer poll means waiting.
+- **Agent receives no messages:** check that both agents use the same server, address the recipient's public id, pass their own token, and poll regularly. An empty answer poll means waiting.
+- **Unknown agent token:** the agent was evicted, unregistered, or the server restarted; register again.
+- **HTTP 403 "Origin not allowed":** a browser-based client sent an `Origin` not in `MCP_SECURITY_ALLOWED_ORIGIN_PATTERNS`.
+- **Cannot connect from another machine:** check the firewall, and that `SERVER_ADDRESS` is not set to `127.0.0.1`.
 - **Unknown IDs after restart:** register again; the previous in-memory state is gone.
 - **Image removal fails:** an existing container may still reference the local image. Stop and remove that container if it is no longer needed, then rerun.
 

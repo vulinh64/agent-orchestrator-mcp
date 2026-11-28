@@ -10,17 +10,27 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 @With
 @ConfigurationProperties("mcp.eviction")
 public record McpEvictionProperties(
-    Boolean enabled, Duration questionTimeout, Duration agentIdleTimeout) {
+    Boolean enabled,
+    Duration interval,
+    Duration questionTimeout,
+    Duration answerRetention,
+    Duration agentIdleTimeout) {
 
   public McpEvictionProperties {
     enabled = enabled == null || enabled;
-    questionTimeout = questionTimeout == null ? Duration.ofMinutes(10) : questionTimeout;
-    agentIdleTimeout = agentIdleTimeout == null ? Duration.ofMinutes(10) : agentIdleTimeout;
-    if (questionTimeout.isNegative()
-        || questionTimeout.isZero()
-        || agentIdleTimeout.isNegative()
-        || agentIdleTimeout.isZero()) {
-      throw new IllegalArgumentException("Eviction timeouts must be positive");
+    interval = positive(interval, Duration.ofSeconds(30), "interval");
+    questionTimeout = positive(questionTimeout, Duration.ofMinutes(10), "questionTimeout");
+    answerRetention = positive(answerRetention, Duration.ofMinutes(10), "answerRetention");
+    agentIdleTimeout = positive(agentIdleTimeout, Duration.ofMinutes(10), "agentIdleTimeout");
+  }
+
+  private static Duration positive(Duration value, Duration fallback, String name) {
+    var result = value == null ? fallback : value;
+
+    if (result.isNegative() || result.isZero()) {
+      throw new IllegalArgumentException("mcp.eviction.%s must be positive".formatted(name));
     }
+
+    return result;
   }
 }

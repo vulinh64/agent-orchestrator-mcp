@@ -7,4 +7,5 @@ import lombok.With;
 
 @Builder
 @With
-public record Answer(UUID questionId, UUID from, String text) {}
+public record Answer(
+    UUID questionId, UUID from, String text, Instant createdAt, Instant retainedUntil) {}

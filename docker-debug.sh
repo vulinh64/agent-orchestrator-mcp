@@ -23,8 +23,8 @@ fi
 
 docker build --tag "$IMAGE" .
 
-# Run attached so application logs and Ctrl+C are available.
-exec docker run --detach \
+# Run attached so application logs and Ctrl+C are available; remove the container on exit.
+exec docker run --rm \
     --name "$CONTAINER" \
     --publish "$HOST_PORT:9999" \
     --env SERVER_PORT=9999 \
