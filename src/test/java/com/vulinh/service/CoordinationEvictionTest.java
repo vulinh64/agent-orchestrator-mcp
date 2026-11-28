@@ -7,7 +7,7 @@ import module java.base;
 import com.vulinh.MutableClock;
 import com.vulinh.config.McpEvictionProperties;
 import com.vulinh.data.Agent;
-import com.vulinh.data.PendingQuestion;
+import com.vulinh.data.QuestionHeader;
 import com.vulinh.data.Registration;
 import org.junit.jupiter.api.Test;
 
@@ -35,11 +35,11 @@ class CoordinationEvictionTest {
         conversations.askQuestion(sender.token(), recipient.id(), UUID.randomUUID(), "hello");
 
     clock.advance(Duration.ofSeconds(44));
-    assertEquals(1, conversations.pollQuestion(recipient.token()).size());
+    assertEquals(1, incoming(recipient).size());
     clock.advance(Duration.ofSeconds(1));
     assertThrows(
         IllegalArgumentException.class,
-        () -> conversations.pollAnswer(sender.token(), question.id()));
+        () -> conversations.getAnswer(sender.token(), question.id()));
     conversations.evictIdleAgents();
     assertEquals(2, registry.listAgents().size());
     clock.advance(Duration.ofSeconds(119));
@@ -67,7 +67,7 @@ class CoordinationEvictionTest {
     assertEquals(original.name(), replacement.name());
     assertNotEquals(original.id(), replacement.id());
     assertThrows(
-        IllegalArgumentException.class, () -> conversations.pollQuestion(original.token()));
+        IllegalArgumentException.class, () -> conversations.pollUpdates(original.token(), null));
   }
 
   @Test
@@ -81,12 +81,12 @@ class CoordinationEvictionTest {
         conversations.askQuestion(sender.token(), recipient.id(), UUID.randomUUID(), "hello");
 
     clock.advance(Duration.ofMinutes(1));
-    conversations.pollAnswer(sender.token(), question.id());
+    conversations.getAnswer(sender.token(), question.id());
     conversations.evictExpiredEntries();
     assertEquals(List.of(sender.id()), agentIds());
     assertEquals(clock.instant(), registry.listAgents().getFirst().lastActivity());
     clock.advance(Duration.ofMinutes(9));
-    conversations.pollQuestion(sender.token());
+    conversations.pollUpdates(sender.token(), null);
     conversations.evictExpiredEntries();
     assertEquals(List.of(sender.id()), agentIds());
     assertEquals(clock.instant(), registry.listAgents().getFirst().lastActivity());
@@ -117,26 +117,25 @@ class CoordinationEvictionTest {
 
     assertEquals(List.of(active.id()), agentIds());
     assertEquals(
-        List.of(retainedPending.id()),
-        conversations.pollQuestion(active.token()).stream().map(PendingQuestion::id).toList());
+        List.of(retainedPending.id()), incoming(active).stream().map(QuestionHeader::id).toList());
 
     for (var removed : List.of(incoming, outgoing, pending)) {
       var error =
           assertThrows(
               IllegalArgumentException.class,
-              () -> conversations.pollAnswer(active.token(), removed.id()));
+              () -> conversations.getAnswer(active.token(), removed.id()));
       assertEquals("Unknown question: " + removed.id(), error.getMessage());
     }
 
     assertEquals(
         "retained answer",
-        conversations.pollAnswer(active.token(), retained.id()).getFirst().text());
+        conversations.getAnswer(active.token(), retained.id()).getFirst().text());
     assertNotNull(
         conversations.askQuestion(active.token(), active.id(), pendingRequest, "new recipient"));
     conversations.evictExpiredEntries();
     assertEquals(
         "retained answer",
-        conversations.pollAnswer(active.token(), retained.id()).getFirst().text());
+        conversations.getAnswer(active.token(), retained.id()).getFirst().text());
   }
 
   @Test
@@ -166,7 +165,7 @@ class CoordinationEvictionTest {
     conversations.evictExpiredEntries();
 
     assertEquals(2, registry.listAgents().size());
-    assertEquals("hi", conversations.pollAnswer(sender.token(), question.id()).getFirst().text());
+    assertEquals("hi", conversations.getAnswer(sender.token(), question.id()).getFirst().text());
   }
 
   @Test
@@ -179,15 +178,15 @@ class CoordinationEvictionTest {
     clock.advance(Duration.ofMinutes(10).minusMillis(1));
     assertEquals(
         question, conversations.askQuestion(sender.token(), recipient.id(), request, "hello"));
-    assertEquals(1, conversations.pollQuestion(recipient.token()).size());
+    assertEquals(1, incoming(recipient).size());
     clock.advance(Duration.ofMillis(1));
-    assertTrue(conversations.pollQuestion(recipient.token()).isEmpty());
+    assertTrue(incoming(recipient).isEmpty());
     assertThrows(
         IllegalArgumentException.class,
         () -> conversations.askQuestion(sender.token(), recipient.id(), request, "hello"));
     assertThrows(
         IllegalArgumentException.class,
-        () -> conversations.pollAnswer(sender.token(), question.id()));
+        () -> conversations.getAnswer(sender.token(), question.id()));
     assertThrows(
         IllegalArgumentException.class,
         () -> conversations.answerQuestion(recipient.token(), question.id(), "late"));
@@ -212,12 +211,15 @@ class CoordinationEvictionTest {
 
     assertEquals(clock.instant().plus(Duration.ofMinutes(3)), answer.retainedUntil());
     clock.advance(Duration.ofMinutes(3).minusMillis(1));
-    assertEquals(List.of(answer), conversations.pollAnswer(sender.token(), question.id()));
+    assertEquals("hi", conversations.getAnswer(sender.token(), question.id()).getFirst().text());
+    assertEquals(
+        "hi", conversations.pollUpdates(sender.token(), null).answered().getFirst().excerpt());
     assertEquals(answer, conversations.answerQuestion(recipient.token(), question.id(), "hi"));
     clock.advance(Duration.ofMillis(1));
+    assertTrue(conversations.pollUpdates(sender.token(), null).answered().isEmpty());
     assertThrows(
         IllegalArgumentException.class,
-        () -> conversations.pollAnswer(sender.token(), question.id()));
+        () -> conversations.getAnswer(sender.token(), question.id()));
     assertThrows(
         IllegalArgumentException.class,
         () -> conversations.askQuestion(sender.token(), recipient.id(), request, "hello"));
@@ -246,7 +248,7 @@ class CoordinationEvictionTest {
     }
 
     var sender = senders.getFirst();
-    var answered = conversations.pollQuestion(recipient.token()).getFirst();
+    var answered = incoming(recipient).getFirst();
     conversations.answerQuestion(recipient.token(), answered.id(), "saved");
 
     var fresh = register("fresh");
@@ -255,15 +257,14 @@ class CoordinationEvictionTest {
         IllegalStateException.class,
         () -> conversations.askQuestion(fresh.token(), recipient.id(), UUID.randomUUID(), "x"));
     clock.advance(Duration.ofMinutes(10));
-    senders.forEach(each -> conversations.pollQuestion(each.token()));
-    conversations.pollQuestion(recipient.token());
-    conversations.pollQuestion(fresh.token());
+    senders.forEach(each -> conversations.pollUpdates(each.token(), null));
+    conversations.pollUpdates(recipient.token(), null);
+    conversations.pollUpdates(fresh.token(), null);
     assertThrows(
         IllegalStateException.class,
         () -> conversations.askQuestion(fresh.token(), recipient.id(), UUID.randomUUID(), "x"));
     conversations.evictExpiredEntries();
-    assertEquals(
-        "saved", conversations.pollAnswer(sender.token(), answered.id()).getFirst().text());
+    assertEquals("saved", conversations.getAnswer(sender.token(), answered.id()).getFirst().text());
     assertNotNull(
         conversations.askQuestion(fresh.token(), recipient.id(), UUID.randomUUID(), "space"));
   }
@@ -275,6 +276,10 @@ class CoordinationEvictionTest {
 
   private Registration register(String name) {
     return registry.register(UUID.randomUUID(), name, "role");
+  }
+
+  private List<QuestionHeader> incoming(Registration agent) {
+    return conversations.pollUpdates(agent.token(), null).incoming();
   }
 
   private List<UUID> agentIds() {
