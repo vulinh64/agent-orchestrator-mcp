@@ -1,6 +1,6 @@
 package com.vulinh.service;
 
-import com.vulinh.config.McpToolResultProperties;
+import com.vulinh.config.McpProperties;
 import dev.toonformat.jtoon.JToon;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
@@ -14,13 +14,13 @@ import tools.jackson.databind.json.JsonMapper;
 @RequiredArgsConstructor
 public class ToolResultEncoder {
 
-  private final McpToolResultProperties properties;
+  private final McpProperties properties;
   private final JsonMapper mapper;
 
   public String encode(Object value) {
     var json = mapper.writeValueAsString(value);
 
-    return switch (properties.format()) {
+    return switch (properties.toolResult().format()) {
       case JSON -> json;
       case TOON -> JToon.encodeJson(json);
     };

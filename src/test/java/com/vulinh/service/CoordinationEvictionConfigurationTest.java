@@ -5,7 +5,7 @@ import static org.mockito.Mockito.*;
 
 import module java.base;
 
-import com.vulinh.config.McpEvictionProperties;
+import com.vulinh.config.McpProperties;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -43,23 +43,36 @@ class CoordinationEvictionConfigurationTest {
   }
 
   @Test
+  void blankIntervalUsesTheBoundDefault() {
+    // MCP_EVICTION_INTERVAL set but empty: the schedule matches what /api/admin/stats reports.
+    assertDelay(Duration.ofSeconds(30), "mcp.eviction.interval=");
+  }
+
+  @Test
   void cleanupDelegatesToCombinedEviction() {
     var service = mock(ConversationService.class);
-    var eviction = new CoordinationEviction(service);
+    var eviction = new CoordinationEviction(service, McpProperties.builder().build());
     eviction.evictExpiredEntries();
     verify(service).evictExpiredEntries();
     verifyNoMoreInteractions(service);
   }
 
   @Test
-  void killSwitchPreventsBeanCreationAndScheduling() {
+  void killSwitchPreventsScheduling() {
     contextRunner
         .withPropertyValues("mcp.eviction.enabled=false")
         .run(
             context -> {
-              assertThat(context).hasNotFailed().doesNotHaveBean(CoordinationEviction.class);
+              assertThat(context).hasNotFailed();
               assertThat(context.getBean(ScheduledTaskHolder.class).getScheduledTasks()).isEmpty();
             });
+  }
+
+  @Test
+  void otherTrueValuesAndBlankEnableCleanupLikeTheBoundProperties() {
+    // The job follows McpProperties, so /api/admin/stats and evictsAt always agree with it.
+    assertDelay(Duration.ofSeconds(30), "mcp.eviction.enabled=on");
+    assertDelay(Duration.ofSeconds(30), "mcp.eviction.enabled=");
   }
 
   private void assertDelay(Duration delay, String... properties) {
@@ -77,7 +90,7 @@ class CoordinationEvictionConfigurationTest {
 
   @Configuration(proxyBeanMethods = false)
   @EnableScheduling
-  @EnableConfigurationProperties(McpEvictionProperties.class)
+  @EnableConfigurationProperties(McpProperties.class)
   @Import(CoordinationEviction.class)
   static class SchedulingConfiguration {}
 }
