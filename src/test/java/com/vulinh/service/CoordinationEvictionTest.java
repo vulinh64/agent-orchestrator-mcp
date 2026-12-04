@@ -5,7 +5,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import module java.base;
 
 import com.vulinh.MutableClock;
-import com.vulinh.config.McpEvictionProperties;
+import com.vulinh.config.McpProperties;
+import com.vulinh.config.McpProperties.Eviction;
 import com.vulinh.data.Agent;
 import com.vulinh.data.QuestionHeader;
 import com.vulinh.data.Registration;
@@ -18,13 +19,13 @@ class CoordinationEvictionTest {
   private ConversationService conversations;
 
   CoordinationEvictionTest() {
-    use(McpEvictionProperties.builder().build());
+    use(Eviction.builder().build());
   }
 
   @Test
   void configuredTimeoutsControlExpirationIndependently() {
     use(
-        McpEvictionProperties.builder()
+        Eviction.builder()
             .questionTimeout(Duration.ofSeconds(45))
             .agentIdleTimeout(Duration.ofMinutes(2))
             .build());
@@ -198,7 +199,7 @@ class CoordinationEvictionTest {
 
   @Test
   void answeredConversationsExpireAfterRetentionAndReleaseCapacity() {
-    use(McpEvictionProperties.builder().answerRetention(Duration.ofMinutes(3)).build());
+    use(Eviction.builder().answerRetention(Duration.ofMinutes(3)).build());
 
     var sender = register("sender");
     var recipient = register("recipient");
@@ -233,7 +234,7 @@ class CoordinationEvictionTest {
 
   @Test
   void cleanupReclaimsQuestionCapacityAndRetainsAnsweredConversations() {
-    use(McpEvictionProperties.builder().answerRetention(Duration.ofHours(1)).build());
+    use(Eviction.builder().answerRetention(Duration.ofHours(1)).build());
 
     var recipient = register("recipient");
     var senders = new ArrayList<Registration>();
@@ -269,7 +270,9 @@ class CoordinationEvictionTest {
         conversations.askQuestion(fresh.token(), recipient.id(), UUID.randomUUID(), "space"));
   }
 
-  private void use(McpEvictionProperties properties) {
+  private void use(Eviction eviction) {
+    var properties = McpProperties.builder().eviction(eviction).build();
+
     registry = new AgentRegistry(properties, clock);
     conversations = new ConversationService(properties, registry, clock);
   }

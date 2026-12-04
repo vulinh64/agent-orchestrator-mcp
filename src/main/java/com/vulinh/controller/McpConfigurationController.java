@@ -1,7 +1,7 @@
 package com.vulinh.controller;
 
-import com.vulinh.config.McpBannerProperties.Format;
 import com.vulinh.config.McpConnectionBanner;
+import com.vulinh.config.McpProperties.Format;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;

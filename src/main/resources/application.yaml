@@ -27,6 +27,11 @@ spring.ai.mcp.server:
 
     Lifetimes: unanswered questions expire {questionTimeout} after creation and answers are kept for {answerRetention}. Agents inactive for {agentIdleTimeout} are removed with their conversations and must register again (new id and token); any call with your token keeps you active. Cancellations and expiries are not reported by poll_updates with afterSequence; an "Unknown question" error means the question is gone. Texts accept up to {maxTextLength} characters and Markdown.
 mcp:
+  # The admin REST API (/api/admin/**) is disabled (404) unless a token is set; clients send it as
+  # "Authorization: Bearer <token>".
+  admin:
+    token: ${MCP_ADMIN_TOKEN:}
+    heartbeat-interval: ${MCP_ADMIN_HEARTBEAT_INTERVAL:15s}
   banner.format: ${MCP_BANNER_FORMAT:JSON}
   tool-result.format: ${MCP_TOOL_RESULT_FORMAT:TOON}
   eviction:

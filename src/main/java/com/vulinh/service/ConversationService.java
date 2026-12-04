@@ -6,7 +6,8 @@ import static com.vulinh.service.CoordinationValidation.validate;
 
 import module java.base;
 
-import com.vulinh.config.McpEvictionProperties;
+import com.vulinh.config.McpProperties;
+import com.vulinh.config.McpProperties.Eviction;
 import com.vulinh.data.Agent;
 import com.vulinh.data.Answer;
 import com.vulinh.data.AnswerHeader;
@@ -16,6 +17,15 @@ import com.vulinh.data.Question;
 import com.vulinh.data.QuestionHeader;
 import com.vulinh.data.SentAnswer;
 import com.vulinh.data.SentQuestion;
+import com.vulinh.data.admin.AdminAnswerDetail;
+import com.vulinh.data.admin.AdminAnswerSummary;
+import com.vulinh.data.admin.AdminEvent;
+import com.vulinh.data.admin.AdminQuestionDetail;
+import com.vulinh.data.admin.AdminQuestionSummary;
+import com.vulinh.data.admin.ConversationCounts;
+import com.vulinh.data.admin.PendingCounts;
+import com.vulinh.data.admin.QuestionStatus;
+import com.vulinh.utils.SecureRandomUtils;
 import com.vulinh.utils.TextUtils;
 import lombok.Builder;
 import lombok.Locked;
@@ -35,9 +45,10 @@ public class ConversationService {
   // remain exact in JSON/JavaScript clients.
   public static final long MAX_RUN_ID = 1L << 20;
 
-  private final McpEvictionProperties evictionProperties;
+  private final Eviction eviction;
   private final AgentRegistry agentRegistry;
   private final Clock clock;
+  private final AdminEventSink events;
 
   @SuppressWarnings("unused")
   private final ReadWriteLock conversationsLock = new ReentrantReadWriteLock();
@@ -58,32 +69,46 @@ public class ConversationService {
 
   @Autowired
   public ConversationService(
-      McpEvictionProperties evictionProperties, AgentRegistry agentRegistry, Clock clock) {
-    this(evictionProperties, agentRegistry, clock, new SecureRandom().nextLong(1, MAX_RUN_ID));
+      McpProperties properties, AgentRegistry agentRegistry, Clock clock, AdminEventSink events) {
+    this(properties, agentRegistry, clock, SecureRandomUtils.nextLong(1, MAX_RUN_ID), events);
+  }
+
+  /** Creates the service without an admin event stream; used by tests. */
+  public ConversationService(McpProperties properties, AgentRegistry agentRegistry, Clock clock) {
+    this(properties, agentRegistry, clock, AdminEventSink.NONE);
   }
 
   /** Creates the service with a fixed run ID in {@code [1, MAX_RUN_ID)}; used by tests. */
   public ConversationService(
-      McpEvictionProperties evictionProperties,
+      McpProperties properties, AgentRegistry agentRegistry, Clock clock, long runId) {
+    this(properties, agentRegistry, clock, runId, AdminEventSink.NONE);
+  }
+
+  /** Creates the service with a fixed run ID and an admin event sink; used by tests. */
+  public ConversationService(
+      McpProperties properties,
       AgentRegistry agentRegistry,
       Clock clock,
-      long runId) {
+      long runId,
+      AdminEventSink events) {
     if (runId < 1 || runId >= MAX_RUN_ID) {
       throw new IllegalArgumentException("runId must be in [1, %d)".formatted(MAX_RUN_ID));
     }
 
-    this.evictionProperties = evictionProperties;
+    this.eviction = properties.eviction();
     this.agentRegistry = agentRegistry;
     this.clock = clock;
+    this.events = events;
     this.sequenceOrigin = runId << 32;
     this.sequence = sequenceOrigin;
   }
 
   @Locked.Write("conversationsLock")
   public SentQuestion askQuestion(UUID token, UUID to, UUID requestId, String text) {
-    var from = agentRegistry.authenticate(token).id();
+    var sender = agentRegistry.authenticate(token);
+    var from = sender.id();
 
-    agentRegistry.requireAgent(to);
+    var recipient = agentRegistry.requireAgent(to);
     requireUuid(requestId, "requestId");
     validate(text, "text", MAX_TEXT_LENGTH);
 
@@ -108,13 +133,13 @@ public class ConversationService {
 
     var question =
         Question.builder()
-            .id(UUID.randomUUID())
+            .id(SecureRandomUtils.randomUuid())
             .requestId(requestId)
             .from(from)
             .to(to)
             .text(text)
             .createdAt(now)
-            .expiresAt(now.plus(evictionProperties.questionTimeout()))
+            .expiresAt(now.plus(eviction.questionTimeout()))
             .build();
 
     questions.put(question.id(), question);
@@ -122,12 +147,28 @@ public class ConversationService {
     questionsPerSender.merge(from, 1, Integer::sum);
     questionSequences.put(question.id(), ++sequence);
 
+    var excerpt = TextUtils.excerpt(text, EXCERPT_LENGTH);
+
+    events.publish(
+        AdminEvent.builder()
+            .type(AdminEvent.Type.QUESTION_ASKED)
+            .timestamp(now)
+            .questionId(question.id())
+            .from(AgentRegistry.toRef(sender))
+            .to(AgentRegistry.toRef(recipient))
+            .textLength(text.length())
+            .excerpt(excerpt)
+            .truncated(excerpt.length() < text.length())
+            .expiresAt(question.expiresAt())
+            .build());
+
     return toSentQuestion(question);
   }
 
   @Locked.Write("conversationsLock")
   public SentAnswer answerQuestion(UUID token, UUID questionId, String text) {
-    var agentId = agentRegistry.authenticate(token).id();
+    var answerer = agentRegistry.authenticate(token);
+    var agentId = answerer.id();
 
     var question = requireQuestion(questionId);
 
@@ -157,11 +198,26 @@ public class ConversationService {
             .from(agentId)
             .text(text)
             .createdAt(now)
-            .retainedUntil(now.plus(evictionProperties.answerRetention()))
+            .retainedUntil(now.plus(eviction.answerRetention()))
             .build();
 
     answers.put(questionId, answer);
     answerSequences.put(questionId, ++sequence);
+
+    var excerpt = TextUtils.excerpt(text, EXCERPT_LENGTH);
+
+    events.publish(
+        AdminEvent.builder()
+            .type(AdminEvent.Type.QUESTION_ANSWERED)
+            .timestamp(now)
+            .questionId(questionId)
+            .from(AgentRegistry.toRef(agentRegistry.requireAgent(question.from())))
+            .to(AgentRegistry.toRef(answerer))
+            .textLength(text.length())
+            .excerpt(excerpt)
+            .truncated(excerpt.length() < text.length())
+            .retainedUntil(answer.retainedUntil())
+            .build());
 
     return toSentAnswer(question, answer);
   }
@@ -249,7 +305,8 @@ public class ConversationService {
 
   @Locked.Write("conversationsLock")
   public SentQuestion cancelQuestion(UUID token, UUID questionId) {
-    var agentId = agentRegistry.authenticate(token).id();
+    var sender = agentRegistry.authenticate(token);
+    var agentId = sender.id();
 
     var question = requireQuestion(questionId);
 
@@ -259,6 +316,15 @@ public class ConversationService {
 
     removeQuestion(question);
 
+    events.publish(
+        AdminEvent.builder()
+            .type(AdminEvent.Type.QUESTION_CANCELLED)
+            .timestamp(clock.instant())
+            .questionId(questionId)
+            .from(AgentRegistry.toRef(sender))
+            .to(AgentRegistry.toRef(agentRegistry.requireAgent(question.to())))
+            .build());
+
     return toSentQuestion(question);
   }
 
@@ -266,9 +332,59 @@ public class ConversationService {
   public Agent unregister(UUID token) {
     var agent = agentRegistry.unregister(token);
 
-    removeQuestionsOf(Set.of(agent.id()));
+    publishAgentRemoved(
+        AdminEvent.Type.AGENT_UNREGISTERED,
+        agent,
+        removeQuestionsOf(List.of(agent)).get(agent.id()),
+        null);
 
     return agent;
+  }
+
+  /**
+   * Removes an agent and its conversations on behalf of an administrator, as if it had
+   * unregistered. Returns false when no such agent exists.
+   */
+  @Locked.Write("conversationsLock")
+  public boolean removeAgentForAdmin(UUID id) {
+    var removed = agentRegistry.removeById(id);
+
+    removed.ifPresent(
+        agent ->
+            publishAgentRemoved(
+                AdminEvent.Type.AGENT_UNREGISTERED,
+                agent,
+                removeQuestionsOf(List.of(agent)).get(agent.id()),
+                AdminEvent.BY_ADMIN));
+
+    return removed.isPresent();
+  }
+
+  /**
+   * Removes an unexpired question and any answer on behalf of an administrator, as if its sender
+   * had cancelled it. Returns false when the question is unknown or expired.
+   */
+  @Locked.Write("conversationsLock")
+  public boolean removeQuestionForAdmin(UUID id) {
+    var question = id == null ? null : questions.get(id);
+
+    if (question == null || isExpired(question, clock.instant())) {
+      return false;
+    }
+
+    removeQuestion(question);
+
+    events.publish(
+        AdminEvent.builder()
+            .type(AdminEvent.Type.QUESTION_CANCELLED)
+            .timestamp(clock.instant())
+            .questionId(question.id())
+            .from(AgentRegistry.toRef(agentRegistry.requireAgent(question.from())))
+            .to(AgentRegistry.toRef(agentRegistry.requireAgent(question.to())))
+            .by(AdminEvent.BY_ADMIN)
+            .build());
+
+    return true;
   }
 
   @Locked.Write("conversationsLock")
@@ -282,12 +398,130 @@ public class ConversationService {
   public void removeExpiredQuestions() {
     var now = clock.instant();
 
-    removeQuestionsIf(question -> isExpired(question, now));
+    for (var question : questions.values().stream().filter(q -> isExpired(q, now)).toList()) {
+      var status = statusOf(question);
+
+      removeQuestion(question);
+
+      // Both participants still exist: removing an agent removes its questions first.
+      events.publish(
+          AdminEvent.builder()
+              .type(AdminEvent.Type.QUESTION_EXPIRED)
+              .timestamp(now)
+              .questionId(question.id())
+              .from(AgentRegistry.toRef(agentRegistry.requireAgent(question.from())))
+              .to(AgentRegistry.toRef(agentRegistry.requireAgent(question.to())))
+              .status(status)
+              .build());
+    }
   }
 
   @Locked.Write("conversationsLock")
   public void evictIdleAgents() {
-    removeQuestionsOf(agentRegistry.evictIdleAgents());
+    var evicted = agentRegistry.evictIdleAgents();
+    var removed = removeQuestionsOf(evicted);
+
+    evicted.forEach(
+        agent ->
+            publishAgentRemoved(
+                AdminEvent.Type.AGENT_EVICTED, agent, removed.get(agent.id()), null));
+  }
+
+  /**
+   * Runs {@code reader} under the conversation and agent read locks, so it observes no concurrent
+   * change and no admin event is published meanwhile. Admin snapshots use this to report an exact
+   * event sequence.
+   */
+  @Locked.Read("conversationsLock")
+  public <T> T readConsistently(Supplier<T> reader) {
+    return agentRegistry.readLocked(reader);
+  }
+
+  /**
+   * Lists unexpired questions for the admin API, newest first. Null filters match everything.
+   * Exposes neither request IDs nor tokens.
+   */
+  @Locked.Read("conversationsLock")
+  public List<AdminQuestionSummary> listQuestionsForAdmin(
+      UUID from, UUID to, QuestionStatus status) {
+    var now = clock.instant();
+
+    return questions.values().stream()
+        .filter(
+            question ->
+                !isExpired(question, now)
+                    && (from == null || question.from().equals(from))
+                    && (to == null || question.to().equals(to))
+                    && (status == null || statusOf(question) == status))
+        .map(this::toAdminSummary)
+        .toList()
+        .reversed();
+  }
+
+  /** Returns an unexpired question with full texts, or empty when unknown or expired. */
+  @Locked.Read("conversationsLock")
+  public Optional<AdminQuestionDetail> findQuestionForAdmin(UUID id) {
+    var question = id == null ? null : questions.get(id);
+
+    if (question == null || isExpired(question, clock.instant())) {
+      return Optional.empty();
+    }
+
+    var answer = answers.get(id);
+
+    return Optional.of(
+        AdminQuestionDetail.builder()
+            .id(question.id())
+            .status(statusOf(question))
+            .from(AgentRegistry.toRefWithRole(agentRegistry.requireAgent(question.from())))
+            .to(AgentRegistry.toRefWithRole(agentRegistry.requireAgent(question.to())))
+            .createdAt(question.createdAt())
+            .expiresAt(question.expiresAt())
+            .textLength(question.text().length())
+            .text(question.text())
+            .answer(
+                answer == null
+                    ? null
+                    : AdminAnswerDetail.builder()
+                        .createdAt(answer.createdAt())
+                        .retainedUntil(answer.retainedUntil())
+                        .textLength(answer.text().length())
+                        .text(answer.text())
+                        .build())
+            .build());
+  }
+
+  /** Counts retained entries, including expired ones awaiting cleanup, as the limits do. */
+  @Locked.Read("conversationsLock")
+  public ConversationCounts countsForAdmin() {
+    return ConversationCounts.builder()
+        .questions(questions.size())
+        .pending(questions.size() - answers.size())
+        .answered(answers.size())
+        .answers(answers.size())
+        .highestPerSender(
+            questionsPerSender.values().stream().mapToInt(Integer::intValue).max().orElse(0))
+        .build();
+  }
+
+  /**
+   * Counts unexpired, unanswered questions per recipient and per sender for the admin agent list,
+   * without building summaries, so the read lock is held only briefly.
+   */
+  @Locked.Read("conversationsLock")
+  public PendingCounts pendingCountsForAdmin() {
+    var now = clock.instant();
+    var incoming = new HashMap<UUID, Integer>();
+    var outgoing = new HashMap<UUID, Integer>();
+
+    for (var question : questions.values()) {
+      if (!answers.containsKey(question.id()) && !isExpired(question, now)) {
+        incoming.merge(question.to(), 1, Integer::sum);
+        outgoing.merge(question.from(), 1, Integer::sum);
+      }
+    }
+
+    return PendingCounts.builder().incoming(incoming).outgoing(outgoing).build();
   }
 
   // Caller holds conversationsLock.
@@ -308,6 +542,43 @@ public class ConversationService {
     var deadline = answer == null ? question.expiresAt() : answer.retainedUntil();
 
     return !deadline.isAfter(now);
+  }
+
+  // Caller holds conversationsLock.
+  private QuestionStatus statusOf(Question question) {
+    return answers.containsKey(question.id()) ? QuestionStatus.ANSWERED : QuestionStatus.PENDING;
+  }
+
+  // Caller holds conversationsLock; both participants exist while the question does.
+  private AdminQuestionSummary toAdminSummary(Question question) {
+    var excerpt = TextUtils.excerpt(question.text(), EXCERPT_LENGTH);
+    var answer = answers.get(question.id());
+
+    return AdminQuestionSummary.builder()
+        .id(question.id())
+        .status(statusOf(question))
+        .from(AgentRegistry.toRef(agentRegistry.requireAgent(question.from())))
+        .to(AgentRegistry.toRef(agentRegistry.requireAgent(question.to())))
+        .createdAt(question.createdAt())
+        .expiresAt(question.expiresAt())
+        .textLength(question.text().length())
+        .excerpt(excerpt)
+        .truncated(excerpt.length() < question.text().length())
+        .answer(answer == null ? null : toAdminAnswerSummary(answer))
+        .build();
+  }
+
+  // Caller holds conversationsLock for writing.
+  private void publishAgentRemoved(
+      AdminEvent.Type type, Agent agent, int removedQuestions, String by) {
+    events.publish(
+        AdminEvent.builder()
+            .type(type)
+            .timestamp(clock.instant())
+            .agent(AgentRegistry.toRefWithRole(agent))
+            .removedQuestions(removedQuestions)
+            .by(by)
+            .build());
   }
 
   // Caller holds conversationsLock; the sender exists because removing an agent removes its
@@ -343,17 +614,36 @@ public class ConversationService {
         .build();
   }
 
-  // Caller holds conversationsLock for writing.
-  private void removeQuestionsOf(Set<UUID> agentIds) {
-    if (!agentIds.isEmpty()) {
-      removeQuestionsIf(
-          question -> agentIds.contains(question.from()) || agentIds.contains(question.to()));
-    }
-  }
+  // Caller holds conversationsLock for writing. Returns, per agent, how many of the removed
+  // questions it sent or received; a question between two removed agents counts for both.
+  private Map<UUID, Integer> removeQuestionsOf(List<Agent> removedAgents) {
+    var ids = removedAgents.stream().map(Agent::id).collect(Collectors.toUnmodifiableSet());
+    var counts = new HashMap<UUID, Integer>();
 
-  // Caller holds conversationsLock for writing.
-  private void removeQuestionsIf(Predicate<Question> predicate) {
-    questions.values().stream().filter(predicate).toList().forEach(this::removeQuestion);
+    ids.forEach(id -> counts.put(id, 0));
+
+    if (ids.isEmpty()) {
+      return counts;
+    }
+
+    for (var question : questions.values().stream().toList()) {
+      var fromRemoved = ids.contains(question.from());
+      var toRemoved = ids.contains(question.to());
+
+      if (fromRemoved || toRemoved) {
+        if (fromRemoved) {
+          counts.merge(question.from(), 1, Integer::sum);
+        }
+
+        if (toRemoved && !question.to().equals(question.from())) {
+          counts.merge(question.to(), 1, Integer::sum);
+        }
+
+        removeQuestion(question);
+      }
+    }
+
+    return counts;
   }
 
   // Caller holds conversationsLock for writing.
@@ -393,6 +683,18 @@ public class ConversationService {
         .truncated(excerpt.length() < answer.text().length())
         .createdAt(answer.createdAt())
         .retainedUntil(answer.retainedUntil())
+        .build();
+  }
+
+  private static AdminAnswerSummary toAdminAnswerSummary(Answer answer) {
+    var excerpt = TextUtils.excerpt(answer.text(), EXCERPT_LENGTH);
+
+    return AdminAnswerSummary.builder()
+        .createdAt(answer.createdAt())
+        .retainedUntil(answer.retainedUntil())
+        .textLength(answer.text().length())
+        .excerpt(excerpt)
+        .truncated(excerpt.length() < answer.text().length())
         .build();
   }
 
