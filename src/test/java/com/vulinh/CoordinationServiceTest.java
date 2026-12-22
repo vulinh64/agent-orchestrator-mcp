@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import module java.base;
 
-import com.vulinh.config.McpEvictionProperties;
+import com.vulinh.config.McpProperties;
 import com.vulinh.data.Agent;
 import com.vulinh.data.AnswerHeader;
 import com.vulinh.data.PendingQuestion;
@@ -19,7 +19,7 @@ import org.junit.jupiter.api.Test;
 class CoordinationServiceTest {
 
   private final MutableClock clock = MutableClock.startingAt("2026-01-01T00:00:00Z");
-  private final McpEvictionProperties properties = McpEvictionProperties.builder().build();
+  private final McpProperties properties = McpProperties.builder().build();
   private final AgentRegistry registry = new AgentRegistry(properties, clock);
   private final ConversationService conversations =
       new ConversationService(properties, registry, clock, RUN_ID);

@@ -2,6 +2,7 @@ package com.vulinh.config;
 
 import module java.base;
 
+import com.vulinh.config.McpProperties.Format;
 import com.vulinh.data.McpClientConfiguration;
 import com.vulinh.data.McpConnection;
 import dev.toonformat.jtoon.JToon;
@@ -24,7 +25,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class McpConnectionBanner {
 
   private final McpServerProperties server;
-  private final McpBannerProperties banner;
+  private final McpProperties properties;
   private final Environment environment;
   private final JsonMapper mapper;
 
@@ -59,24 +60,25 @@ public class McpConnectionBanner {
     log.info(
         "\nMCP client configuration — protocol: {}, format: {}\n{}",
         server.getProtocol(),
-        banner.format(),
-        configuration(baseUrl, banner.format()));
+        properties.banner().format(),
+        configuration(baseUrl, properties.banner().format()));
   }
 
-  public String configuration(String baseUrl, McpBannerProperties.Format format) {
-    var endpoint =
-        switch (server.getProtocol()) {
-          case SSE -> environment.getProperty("spring.ai.mcp.server.sse-endpoint", "/sse");
-          case STREAMABLE, STATELESS ->
-              environment.getProperty("spring.ai.mcp.server.streamable-http.mcp-endpoint", "/mcp");
-        };
-
+  public String configuration(String baseUrl, Format format) {
     return render(
-        server.getName(), server.getProtocol(), "%s%s".formatted(baseUrl, endpoint), format);
+        server.getName(), server.getProtocol(), "%s%s".formatted(baseUrl, endpoint()), format);
   }
 
-  public String render(
-      String name, ServerProtocol protocol, String url, McpBannerProperties.Format format) {
+  /** The configured transport endpoint path, e.g. {@code /mcp} or {@code /sse}. */
+  public String endpoint() {
+    return switch (server.getProtocol()) {
+      case SSE -> environment.getProperty("spring.ai.mcp.server.sse-endpoint", "/sse");
+      case STREAMABLE, STATELESS ->
+          environment.getProperty("spring.ai.mcp.server.streamable-http.mcp-endpoint", "/mcp");
+    };
+  }
+
+  public String render(String name, ServerProtocol protocol, String url, Format format) {
     var type = protocol == ServerProtocol.SSE ? "sse" : "http";
 
     var connection = McpConnection.builder().type(type).url(url).build();

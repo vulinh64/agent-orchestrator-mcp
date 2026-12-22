@@ -1,7 +1,5 @@
 package com.vulinh.config;
 
-import module java.base;
-
 import com.vulinh.service.ConversationService;
 import com.vulinh.utils.TextUtils;
 import lombok.RequiredArgsConstructor;
@@ -23,8 +21,7 @@ public class McpInstructionsRenderer implements BeanPostProcessor {
       "encoded as TOON, a compact form of JSON: \"key: value\" lines, indentation for nesting, and \"name[N]{a,b}:\" followed by N rows of comma-separated values (quoted when needed)";
 
   // Resolved lazily: post-processors are created before ordinary beans.
-  private final ObjectProvider<McpEvictionProperties> evictionProperties;
-  private final ObjectProvider<McpToolResultProperties> toolResultProperties;
+  private final ObjectProvider<McpProperties> mcpProperties;
 
   @Override
   public Object postProcessBeforeInitialization(Object bean, String beanName) {
@@ -36,9 +33,10 @@ public class McpInstructionsRenderer implements BeanPostProcessor {
   }
 
   public String render(String template) {
-    var eviction = evictionProperties.getObject();
+    var properties = mcpProperties.getObject();
+    var eviction = properties.eviction();
     var resultFormat =
-        switch (toolResultProperties.getObject().format()) {
+        switch (properties.toolResult().format()) {
           case JSON -> "encoded as JSON";
           case TOON -> TOON_DESCRIPTION;
         };

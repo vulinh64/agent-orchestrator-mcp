@@ -10,6 +10,6 @@ import lombok.With;
 public record McpClientConfiguration(Map<String, McpConnection> mcpServers) {
 
   public McpClientConfiguration {
-    mcpServers = mcpServers == null ? Collections.emptyMap() : mcpServers;
+    mcpServers = mcpServers == null ? Map.of() : Map.copyOf(mcpServers);
   }
 }

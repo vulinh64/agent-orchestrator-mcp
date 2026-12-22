@@ -1,9 +1,6 @@
 package com.vulinh;
 
-import com.vulinh.config.McpBannerProperties;
-import com.vulinh.config.McpEvictionProperties;
-import com.vulinh.config.McpSecurityProperties;
-import com.vulinh.config.McpToolResultProperties;
+import com.vulinh.config.McpProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -11,12 +8,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 
 @EnableScheduling
 @SpringBootApplication
-@EnableConfigurationProperties({
-  McpBannerProperties.class,
-  McpEvictionProperties.class,
-  McpSecurityProperties.class,
-  McpToolResultProperties.class
-})
+@EnableConfigurationProperties(McpProperties.class)
 public class AgentOrchestratorMcpApplication {
 
   static void main(String[] args) {

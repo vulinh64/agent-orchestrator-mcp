@@ -6,14 +6,17 @@ import static com.vulinh.service.CoordinationValidation.validate;
 
 import module java.base;
 
-import com.vulinh.config.McpEvictionProperties;
+import com.vulinh.config.McpProperties;
 import com.vulinh.data.Agent;
 import com.vulinh.data.Registration;
+import com.vulinh.data.admin.AdminEvent;
+import com.vulinh.data.admin.AgentRef;
+import com.vulinh.utils.SecureRandomUtils;
 import lombok.Builder;
 import lombok.Locked;
-import lombok.RequiredArgsConstructor;
 import lombok.With;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
@@ -24,7 +27,6 @@ import org.springframework.stereotype.Service;
  * agents' conversations are removed atomically with them.
  */
 @Service
-@RequiredArgsConstructor
 public class AgentRegistry {
 
   public static final int MAX_AGENTS = 256;
@@ -36,8 +38,9 @@ public class AgentRegistry {
   private static final char[] ALLOWED_NAME_CHARACTERS =
       "abcdefghijklmnopqrstuvwxyz0123456789_-".toCharArray();
 
-  private final McpEvictionProperties evictionProperties;
+  private final McpProperties.Eviction eviction;
   private final Clock clock;
+  private final AdminEventSink events;
 
   @SuppressWarnings("unused")
   private final ReadWriteLock agentsLock = new ReentrantReadWriteLock();
@@ -46,6 +49,26 @@ public class AgentRegistry {
   private final Map<UUID, Entry> agents = new LinkedHashMap<>();
   private final Map<UUID, UUID> registrations = new HashMap<>();
   private final Map<UUID, UUID> tokens = new HashMap<>();
+
+  @Autowired
+  public AgentRegistry(McpProperties properties, Clock clock, AdminEventSink events) {
+    this.eviction = properties.eviction();
+    this.clock = clock;
+    this.events = events;
+  }
+
+  /** Creates a registry without an admin event stream; used by tests. */
+  public AgentRegistry(McpProperties properties, Clock clock) {
+    this(properties, clock, AdminEventSink.NONE);
+  }
+
+  public static AgentRef toRef(Agent agent) {
+    return AgentRef.builder().id(agent.id()).name(agent.name()).build();
+  }
+
+  public static AgentRef toRefWithRole(Agent agent) {
+    return toRef(agent).withRole(agent.role());
+  }
 
   @Locked.Write("agentsLock")
   public Registration register(UUID requestId, String preferredName, String role) {
@@ -85,7 +108,7 @@ public class AgentRegistry {
 
     var agent =
         Agent.builder()
-            .id(UUID.randomUUID())
+            .id(SecureRandomUtils.randomUuid())
             .name(uniqueName(normalizedName))
             .role(normalizedRole)
             .lastActivity(clock.instant())
@@ -94,7 +117,7 @@ public class AgentRegistry {
     var entry =
         Entry.builder()
             .agent(agent)
-            .token(UUID.randomUUID())
+            .token(SecureRandomUtils.randomUuid())
             .requestId(requestId)
             .requestedName(normalizedName)
             .build();
@@ -103,12 +126,28 @@ public class AgentRegistry {
     registrations.put(requestId, agent.id());
     tokens.put(entry.token(), agent.id());
 
+    events.publish(
+        AdminEvent.builder()
+            .type(AdminEvent.Type.AGENT_REGISTERED)
+            .timestamp(agent.lastActivity())
+            .agent(toRefWithRole(agent))
+            .build());
+
     return toRegistration(entry);
   }
 
   @Locked.Read("agentsLock")
   public List<Agent> listAgents() {
     return agents.values().stream().map(Entry::agent).toList();
+  }
+
+  /**
+   * Runs {@code reader} under the agent read lock so it sees no concurrent registration or removal.
+   * {@link ConversationService#readConsistently} combines this with the conversation lock.
+   */
+  @Locked.Read("agentsLock")
+  public <T> T readLocked(Supplier<T> reader) {
+    return reader.get();
   }
 
   /** Resolves a caller token to its agent and refreshes the agent's activity. */
@@ -138,8 +177,16 @@ public class AgentRegistry {
 
   // Call only through ConversationService; see the class documentation.
   @Locked.Write("agentsLock")
-  public Set<UUID> evictIdleAgents() {
-    var cutoff = clock.instant().minus(evictionProperties.agentIdleTimeout());
+  public Optional<Agent> removeById(UUID id) {
+    var entry = id == null ? null : agents.get(id);
+
+    return Optional.ofNullable(entry).map(this::remove).map(Entry::agent);
+  }
+
+  // Call only through ConversationService; see the class documentation.
+  @Locked.Write("agentsLock")
+  public List<Agent> evictIdleAgents() {
+    var cutoff = clock.instant().minus(eviction.agentIdleTimeout());
 
     var idle =
         agents.values().stream()
@@ -148,7 +195,7 @@ public class AgentRegistry {
 
     idle.forEach(this::remove);
 
-    return idle.stream().map(entry -> entry.agent().id()).collect(Collectors.toUnmodifiableSet());
+    return idle.stream().map(Entry::agent).toList();
   }
 
   // Caller holds agentsLock for writing.

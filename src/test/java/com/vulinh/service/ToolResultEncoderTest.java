@@ -4,8 +4,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import module java.base;
 
-import com.vulinh.config.McpToolResultProperties;
-import com.vulinh.config.McpToolResultProperties.Format;
+import com.vulinh.config.McpProperties;
+import com.vulinh.config.McpProperties.Format;
 import com.vulinh.data.AnswerHeader;
 import com.vulinh.data.ConversationSnapshot;
 import dev.toonformat.jtoon.JToon;
@@ -34,7 +34,7 @@ class ToolResultEncoderTest {
 
   @Test
   void toonIsTheDefaultAndCarriesTheSameFieldsAsJson() {
-    assertEquals(Format.TOON, McpToolResultProperties.builder().build().format());
+    assertEquals(Format.TOON, McpProperties.builder().build().toolResult().format());
 
     var json = encoder(Format.JSON).encode(snapshot);
     var toon = encoder(Format.TOON).encode(snapshot);
@@ -47,6 +47,10 @@ class ToolResultEncoderTest {
   }
 
   private ToolResultEncoder encoder(Format format) {
-    return new ToolResultEncoder(McpToolResultProperties.builder().format(format).build(), mapper);
+    return new ToolResultEncoder(
+        McpProperties.builder()
+            .toolResult(McpProperties.ToolResult.builder().format(format).build())
+            .build(),
+        mapper);
   }
 }

@@ -5,9 +5,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import module java.base;
 import module java.net.http;
 
-import com.vulinh.config.McpBannerProperties;
-import com.vulinh.config.McpBannerProperties.Format;
 import com.vulinh.config.McpConnectionBanner;
+import com.vulinh.config.McpProperties;
+import com.vulinh.config.McpProperties.Format;
 import dev.toonformat.jtoon.JToon;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -111,7 +111,7 @@ class McpConnectionBannerTest {
     var banner =
         new McpConnectionBanner(
             new McpServerProperties(),
-            McpBannerProperties.builder().build(),
+            McpProperties.builder().build(),
             new MockEnvironment(),
             mapper);
     String url =
@@ -141,7 +141,7 @@ class McpConnectionBannerTest {
     var banner =
         new McpConnectionBanner(
             new McpServerProperties(),
-            McpBannerProperties.builder().build(),
+            McpProperties.builder().build(),
             environment,
             JsonMapper.builder().build());
 
